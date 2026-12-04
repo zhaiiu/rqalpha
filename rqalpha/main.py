@@ -16,14 +16,16 @@
 #         详细的授权流程，请联系 public@ricequant.com 获取。
 
 import datetime
+import io
 import sys
 from pprint import pformat
 from itertools import chain
+from typing import Tuple
 
 import jsonpickle.ext.numpy as jsonpickle_numpy
 import logbook
-import six
 from rqalpha import const
+from rqalpha.const import MARKET, TRADING_CALENDAR_TYPE
 from rqalpha.core.executor import Executor
 from rqalpha.core.strategy import Strategy
 from rqalpha.core.strategy_context import StrategyContext
@@ -32,6 +34,7 @@ from rqalpha.data.base_data_source import BaseDataSource
 from rqalpha.data.data_proxy import DataProxy
 from rqalpha.environment import Environment
 from rqalpha.core.events import EVENT, Event
+from rqalpha.core.hooks import HookRegistry, HookSpec, Waterfall
 from rqalpha.core.execution_context import ExecutionContext
 from rqalpha.interface import Persistable
 from rqalpha.mod import ModHandler
@@ -46,19 +49,27 @@ from rqalpha.utils.persisit_helper import PersistHelper
 jsonpickle_numpy.register_handlers()
 
 
-def _adjust_start_date(config, data_proxy):
-    origin_start_date, origin_end_date = config.base.start_date, config.base.end_date
-    start, end = data_proxy.available_data_range(config.base.frequency)
+DateRange = Tuple[datetime.date, datetime.date]
+AVAILABLE_DATA_RANGE: "HookSpec[Waterfall[[str], DateRange]]" = HookSpec("available_data_range", Waterfall)
 
-    config.base.start_date = max(start, config.base.start_date)
-    config.base.end_date = min(end, config.base.end_date)
+
+def _adjust_start_date(config, data_proxy, hook_registry: HookRegistry):
+    def _restrict_range(current: DateRange, _: str) -> DateRange:
+        start, end = current
+        return max(start, config.base.start_date), min(end, config.base.end_date)
+
+    hook = hook_registry.hook(AVAILABLE_DATA_RANGE)
+    hook.register(_restrict_range)
+    frequency = config.base.frequency
+    origin_start_date, origin_end_date = config.base.start_date, config.base.end_date
+    config.base.start_date, config.base.end_date = hook.apply(data_proxy.available_data_range(frequency), frequency)
 
     config.base.trading_calendar = data_proxy.get_trading_dates(config.base.start_date, config.base.end_date)
     if len(config.base.trading_calendar) == 0:
         raise patch_user_exc(
             ValueError(
-                _(u"There is no data between {start_date} and {end_date}. Please check your"
-                  u" data bundle or select other backtest period.").format(
+                _("There is no data between {start_date} and {end_date}. Please check your"
+                  " data bundle or select other backtest period.").format(
                     start_date=origin_start_date, end_date=origin_end_date)))
     config.base.start_date = config.base.trading_calendar[0].date()
     config.base.end_date = config.base.trading_calendar[-1].date()
@@ -76,7 +87,7 @@ def init_persist_helper(env, ucontext, executor, config):
         return None
     persist_provider = env.persist_provider
     if persist_provider is None:
-        raise RuntimeError(_(u"Missing persist provider. You need to set persist_provider before use persist"))
+        raise RuntimeError(_("Missing persist provider. You need to set persist_provider before use persist"))
     persist_helper = PersistHelper(persist_provider, env.event_bus, config.base.persist_mode)
     for key, obj in chain([
         ('user_context', ucontext),
@@ -146,19 +157,15 @@ def run(config, source_code=None, user_funcs=None):
         mod_handler.set_env(env)
         mod_handler.start_up()
 
-        if not env.data_source:
-            env.set_data_source(BaseDataSource(
-                config.base.data_bundle_path, 
-                getattr(config.base, "future_info", {}),
-                const.DEFAULT_ACCOUNT_TYPE.FUTURE in config.base.accounts and config.base.futures_time_series_trading_parameters,
-                config.base.end_date
-            ))
-        if env.price_board is None:
+        market = MARKET(getattr(env.config.base, "market", "CN"))
+        if not hasattr(env, "data_source"):
+            env.set_data_source(BaseDataSource(config.base, market=market))
+        if not hasattr(env, "price_board"):
             from rqalpha.data.bar_dict_price_board import BarDictPriceBoard
-            env.price_board = BarDictPriceBoard()
-        env.set_data_proxy(DataProxy(env.data_source, env.price_board))
+            env.set_price_board(BarDictPriceBoard())
+        env.set_data_proxy(DataProxy(env.data_source, env.price_board, market=market))
 
-        _adjust_start_date(env.config, env.data_proxy)
+        _adjust_start_date(env.config, env.data_proxy, env.hook_registry)
 
         ctx = ExecutionContext(const.EXECUTION_PHASE.GLOBAL)
         ctx._push()
@@ -170,11 +177,13 @@ def run(config, source_code=None, user_funcs=None):
 
         assert env.broker is not None
         assert env.event_source is not None
-        if env.portfolio is None:
+
+        # broker, event_source 已就绪，相关 Mod 可以创建并注册 Portfolio。如果没有 Mod 注册，则使用默认 Portfolio
+        env.event_bus.publish_event(Event(EVENT.INIT_PORTFOLIO))
+        if not hasattr(env, "portfolio"):
             from rqalpha.portfolio import Portfolio
             env.set_portfolio(Portfolio(
-                config.base.accounts, config.base.init_positions, config.mod.sys_accounts.financing_rate,
-                config.base.start_date, env.data_proxy, env.event_bus
+                config.base.accounts, config.base.init_positions, config.mod.sys_accounts.financing_rate, env
             ))
 
         env.event_bus.publish_event(Event(EVENT.POST_SYSTEM_INIT))
@@ -236,6 +245,7 @@ def run(config, source_code=None, user_funcs=None):
             persist_helper.persist()
         code = _exception_handler(e)
         mod_handler.tear_down(code, e)
+        raise e
     except Exception as e:
         if init_succeed and persist_helper and env.config.base.persist_mode == const.PERSIST_MODE.ON_CRASH:
             persist_helper.persist()
@@ -245,16 +255,19 @@ def run(config, source_code=None, user_funcs=None):
 
         code = _exception_handler(user_exc)
         mod_handler.tear_down(code, user_exc)
+        raise user_exc
     else:
         if persist_helper and env.config.base.persist_mode == const.PERSIST_MODE.ON_NORMAL_EXIT:
             persist_helper.persist()
         result = mod_handler.tear_down(const.EXIT_CODE.EXIT_SUCCESS)
-        system_log.debug(_(u"strategy run successfully, normal exit"))
+        system_log.debug(_("strategy run successfully, normal exit"))
         return result
+    finally:
+        cleanup_resources(env)
 
 
 def _exception_handler(e):
-    user_system_log.exception(_(u"strategy execute exception"))
+    user_system_log.exception(_("strategy execute exception"))
     user_system_log.error(e.error)
     if not is_user_exc(e.error.exc_val):
         return const.EXIT_CODE.EXIT_INTERNAL_ERROR
@@ -288,12 +301,37 @@ def enable_profiler(env, scope):
 
 
 def output_profile_result(env):
-    stdout_trap = six.StringIO()
+    stdout_trap = io.StringIO()
     env.profile_deco.print_stats(stdout_trap)
     profile_output = stdout_trap.getvalue()
     profile_output = profile_output.rstrip()
-    six.print_(profile_output)
+    print(profile_output)
     env.event_bus.publish_event(Event(EVENT.ON_LINE_PROFILER_RESULT, result=profile_output))
+
+
+def cleanup_resources(env):
+    """
+    清理资源，防止内存泄漏
+    在每次策略运行结束后调用，确保对象能被正确回收
+    """
+    # 1. 清理 Environment 单例引用
+    Environment._env = None
+    # 2. 清理 DataProxy 的实例方法缓存
+    if hasattr(env, 'data_proxy'):
+        for method_name in [
+            '_get_prev_close', '_get_prev_settlement', '_get_settlement', 'get_bar', 'instrument', 'instrument_not_none'
+        ]:
+            method = getattr(env.data_proxy, method_name, None)
+            if method and hasattr(method, 'cache_clear'):
+                method.cache_clear()
+    # 3. 清理 BaseDataSource 中的 Instrument 缓存（这是最大的内存占用）
+    if hasattr(env, 'data_source'):
+        for property_name in ['_id_instrument_map', '_sym_instrument_map', '_grouped_instruments']:
+            if hasattr(env.data_source, property_name):
+                getattr(env.data_source, property_name).clear()
+
+    # 4. 清理 Hook
+    env.hook_registry.clear()
 
 
 def set_loggers(config):

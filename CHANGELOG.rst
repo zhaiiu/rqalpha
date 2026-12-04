@@ -2,6 +2,376 @@
 CHANGELOG
 ==================
 
+6.5.0
+==================
+
+**[核心重构]**
+
+**将 Event 机制扩展为 Hook 机制**
+
+引入更加灵活的 Hook 机制，将原有的单向通知能力扩展为计算协作。同时兼容原有的 EventBus 接口。
+
+该机制以依赖倒置、开闭原则和可组合性为基础：各方（框架和 Mod、Mod 和 Mod之间）围绕明确的契约协作，使业务能力通过组合演进。
+
+该机制提供了更现代的静态检查支持，触发方和监听方需要严格约定 callback 签名和有关数据类型，改善原 Event 机制几乎无类型约束的问题。
+
+本次提供了 Notify 单向通知和 Waterfall 结果传递机制。
+未来可进一步支持更加丰富的执行方式，Mod 或可通过该机制实现拦截系统逻辑、注入自定义逻辑、中断系统代码等能力。
+
+**[问题修复]**
+
+- 修复回测从基准行情首日开始时，分析模块因缺少前一交易日行情而报错的问题；根据基准行情可用范围自动调整回测起止日期，确保收益率计算完整。
+- 修复分钟回测中，设置 ``matching_type="next_bar"`` 时在集合竞价阶段下单可能报错的问题；未进入连续交易时段的标的，其订单将延后至该标的进入连续交易时段后撮合。
+
+6.4.2
+==================
+
+**[新增功能]**
+
+- 支持 pandas 3.0: 依赖范围放宽至 ``<4.0.0``，适配索引访问、字符串类型及已移除的配置项
+
+**[改善内容]**
+
+- 新增 ``**expect_df**`` 显式传参告警：覆盖范围为 ``get_price``, ``get_securities_margin``, ``get_shares``, ``get_turnover_rate``, ``get_price_change_rate``, ``get_factor``, ``get_stock_connect``
+
+**[移除内容]**
+
+- 移除三个旧接口: 已移除在 rqdata 中不再支持的 ``get_fundamentals``, ``get_financials``, ``get_pit_financials``
+
+6.4.1
+==================
+
+**[新增功能]**
+
+- 新增 ``rqalpha.utils.datetime_func`` 下的 ``china_now``、``china_today`` 与时区常量 ``CHINA_TIMEZONE``，用于获取中国市场时区（北京时间，东八区）的当前时间与日期，取值与运行机器所在时区无关
+
+**[问题修复]**
+
+- 修复 bundle 生成与更新流程取用运行机器本地日期的问题：bundle 下载地址的月份、收益率曲线与 ST/停牌数据的截止日、日线 bundle 是否需要更新，均改为按中国市场时区（北京时间）判断
+- 修复 ``history_bars`` 无法获取指数上市前行情的问题
+
+**[For Mod 开发者] 接口变更指引**
+
+- ``DataProxy.history_bars`` 首个参数由 ``order_book_id`` 改为 ``id_or_ins``，可传入 ``order_book_id`` 字符串或 ``Instrument`` 对象；以 ``order_book_id=`` 关键字调用的 Mod 需改用 ``id_or_ins=``。传入 ``Instrument`` 时直接使用该合约，不再按查询时点重新定位合约（需要「按 dt 选择合约、含指数上市前行情放宽」的行为时，请继续传入字符串）。
+
+
+6.4.0
+==================
+
+**[新增功能]**
+
+- 新增 ``base.market`` 配置项，允许设置回测市场，accounts 币种将跟随市场变动
+- 支持为 ETF 默认类型、债券 ETF 和货币 ETF 分别配置佣金费率及最低佣金；旧 bundle 需更新以包含 ``fund_type`` 字段
+
+**[问题修复]**
+
+- 修复股票代码转换后现金与持仓成本可能不一致的问题，确保转换后的持仓与资金连续性
+- 改进已退市或尚未上市标的的仓位查询，以及合约匹配歧义时的错误处理
+
+**[兼容性与扩展]**
+
+- Bundle 更新流程加载 ``hdf5plugin``，增强压缩 HDF5 数据的兼容性。
+- 分析报告将港股交易纳入股票换手率计算。
+
+**[For Mod 开发者] 接口变更指引**
+
+- ``Position`` 及内置持仓类的构造函数首个参数由 ``order_book_id`` 改为 ``instrument``；自定义 ``Position`` 或覆写 ``Account._init_position`` 的 Mod 应改为接收并传递对应的 ``Instrument`` 对象。位置参数传入字符串暂时兼容，但 ``order_book_id=`` 关键字调用不再支持。
+- 新增 ``EVENT.INIT_PORTFOLIO`` 事件，Mod 可在 Broker、事件源及 DataProxy 初始化完成后注册自定义 Portfolio。
+
+6.3.0
+==================
+
+- RQAlpha 支持资金不足时按配置进行订单部分成交
+- 优化 bundle 数据更新框架，支持更新错误信息收集
+- 最低支持 Python 版本提升至 3.8，不再支持 Python 3.7
+
+
+6.2.1
+==================
+
+- 优化 bundle 增量更新效率
+
+
+6.2.0
+==================
+
+- 支持 A股 红利税按持股期限差异化征收 (20%、10%、0% 阶梯税率)
+- 新增商品转让增值税
+- 修复 bundle 行情数据文件压缩异常问题
+
+
+6.1.5
+==================
+
+- 回测结果图片和 Excel 报告新增年化双边换手倍数
+- `order_target_portfolio_smart` API 性能优化
+- `AbstractPosition` 类新增 property: instrument
+- 修复分红再投资未考虑交易费用的问题
+- 修复获取结算价时，只允许期货获取的问题，将品种范围扩增为: 期货、期权、现货
+
+
+6.1.4
+==================
+
+下单接口变更：
+- `order_target_portfolio_smart` API 支持 ETF/LOF/REITs 品种
+- `order_target_portfolio` API 支持 REITs 品种
+
+涨跌停边界撮合修正：
+- 是否触及涨跌停判断修改为按 tick_size 做容差处理
+- 获取到的涨跌停价为 NaN 时，认为标的没有涨跌停限制
+
+
+6.1.3
+==================
+
+- 修复 `all_instruments` 获取数据确实的问题
+
+
+6.1.2
+==================
+
+- 修复更新 bundle 数据时，由于数据量过大导致断开与 rqdata 的连接
+
+
+6.1.0
+==================
+
+本次迭代包含重大的架构基本假设变更：
+  - 旧版本隐含假设了 每个 order_book_id 只对应唯一的 Instrument 对象，这与实际业务逻辑不符；
+  - 新版本假设 instrument 是时序的，同一个 order_book_id 在不同时间点可能对应不同的 Instrument 对象；
+
+**[不兼容改动]**
+
+- `order` 和 `order_to` 下单 API 的 order_book_id 参数名修改为 id_or_ins
+- `get_position` 不能传入还未上市的 order_book_id，传入此类代码会抛出异常
+- `Instrument.listing_at` 更名为 `active_at`，旧方法移除
+
+**[新增功能]**
+
+- 新增 `active_instrument` / `active_instruments` API，用于获取当前交易时点正在活跃（上市中、未退市）的合约对象
+- 新增 `instrument_history`/ `instruments_history` API，用于获取合约历史记录列表（包含未上市或已退市合约）
+
+**[重构和改善]**
+
+- API 参数校验支持自动转换（Instrument/symbol -> order_book_id），统一下单与查询路径
+- 风控、下单、分析等模块统一基于交易时点的合约对象进行判断
+
+**[其他改进]**
+
+- 依赖调整：`typing-extensions` 版本提升至 `>=4.5.0`
+- 更新翻译文件
+
+**[For Mod 开发者] 接口变更指引**
+
+- `DataProxy` 增加合约历史/活跃合约相关接口（如 `get_active_instrument(s)`、`get_instrument_history`、`get_instruments_history` 等）
+- `Environment.get_instrument` 及 `DataProxy` 旧合约相关接口（因不符合新假设）标记为废弃
+- 参数校验体系调整
+  - 新增 `assure_that` 支持参数自动转换（如 Instrument / symbol -> order_book_id），若 API 内部需要参数格式转换，推荐直接使用该功能将检验和转换合并
+  - 移除部分依赖 “全局唯一 Instrument” 假设的校验规则，如 `is_valid_stock` / `is_valid_future` / `is_valid_instrument` 等
+  - 新增 `is_valid_order_book_id` 用于 order_book_id 的基础合法性检验/转换
+
+
+6.0.0
+==================
+
+**[新增功能]**
+
+- `mod_sys_accounts`新增 `dividend_tax_rate` 配置项，支持固定股息税率配置，默认为 0
+- 新增 `order_target_portfolio_smart` API，相比 `order_target_portfolio` 更加智能和精确
+
+**[问题修复]**
+
+- 修复分红情况下 `position_pnl` 的计算
+- 修复 `order_value` 及关联 API 在算法单撮合场景下对可买股数估计不准的问题
+
+**[重构和改善]**
+
+- 重构测试框架，从自定义框架迁移到 pytest，提升测试灵活性和功能性，更好地与 IDE 集成
+- 重构 `BaseDataSource`，改善代码质量和性能；废弃 `InstrumentStore` 和 `AbstractInstrumentStore`
+- 重构更新 bundle 的部分代码，提升扩展性
+- 修改 `DataProxy` 的部分接口，改进代码质量和类型安全性
+- 重构 `StockPosition` 类，增强分红拆分计算的鲁棒性
+- 重构 `AnalyserMod`，增加对部分非 A 股交易日历的 benchmark 的支持
+- 重构 `StockTransactionCostDecider` 和 `FutureTransactionCostDecider`，适配新的接口、简化代码
+- 改善 `Instrument`、`Order` 和 `Trade` 类，简化使用、提升性能
+- 改善 `Portfolio` 和 `Account` 类，提升针对不同合约及多市场场景下的扩展性
+- 改善类型提示
+- 大幅改善进程内多次运行回测会出现的内存泄漏问题
+
+**[其他改进]**
+
+- 策略抛出异常时，RQAlpha 主函数或进程最终也会抛出异常（而不是仅打印错误日志）
+- 更新翻译文件
+
+
+**[For Mod 开发者] 接口变更指引**
+
+本版本对接口进行了重大重构，主要目的是简化代码、提升类型安全性及提升针对多市场交易的扩展性
+
+**1. `interface.py` 变更**
+
+- `AbstractTransactionCostDecider` 接口发生重大变更，多个方法合并为单一 `calc` 方法
+- `DataSource` 新增 `get_exchange_rate` 方法，对于单一货币的场景，简单返回全 1 的汇率结构即可（参考 `BaseDataSource` 的实现）
+
+**2. `BaseDataSource` 接口变更**
+
+- `register_xxx_store` 增加 `market` 参数，`register_instrument_store` 替换为 `register_instruments`
+- `InstrumentStore` 和 `AbstractInstrumentStore` 已标记为废弃
+
+**3. `DataProxy` 接口变更**
+
+- 删除 `get_dividend_by_book_date` 和 `get_split_by_ex_date` 方法
+- `get_prev_close` 方法新增 `adjust_type` 参数
+- 新增 `instrument_not_none` 和 `multi_instruments` 方法，提高类型安全性
+- 新增 `get_exchange_rate` 方法，用于获取汇率数据
+- 交易日历相关方法 `trading_calendar_type` 参数的默认值改为 `TRADING_CALENDAR_TYPE.CN_STOCK`
+
+**4. `Environment` 接口变更**
+
+- 简化税费计算相关接口，将功能重叠的多个接口合并精简为 `calc_transaction_cost`
+- 变更多个组件属性的行为以提升类型安全，以下属性在未设置之前尝试访问会抛出 `AttributeError`（而不是返回 `None`）：
+  - `data_proxy`
+  - `data_source`
+  - `price_board`
+  - `event_source`
+  - `broker`
+  - `strategy_loader`
+  - `portfolio`
+  - `mod_dict`
+  - `user_strategy`
+
+**4. 各 model 和业务类**
+
+- `Instrument`
+  - 构造函数新增 `market` 参数，非中国市场标的需要传入该参数
+  - 新增 `min_order_quantity` 和 `order_step_size` 属性，改善原 `round_lot` 含义模糊的问题
+
+- `Order`
+  - 新增 `estimated_transaction_cost` 属性，用于估算订单交易成本
+
+- `Trade` 
+  - 构造后不再需要显式设置 `commission` 和 `tax`，这一过程已集成至 `__from_create__` 内部
+
+- `Account`
+  - 增加 `available_cash_for` 方法，用于在多市场场景下获取指定标的的可用资金，风控场景应使用该方法而不是 `cash` 属性
+
+**5. 枚举类型变化**
+
+- `TRADING_CALENDAR_TYPE` 新增 `HK_STOCK` 和 `SOUTHBOUND` 类型，原 `EXCHANGE` 类型重命名为 `CN_STOCK`
+- 新增 `MARKET` 枚举 (`MARKET.CN`, `MARKET.HK`) 用于多市场支持
+
+**6. 重构测试框架**
+
+- 新的回测结果断言工具
+  - `rqalpha.utils.testing` 下新增 `assert_result` 工具函数，用于断言回测结果与文件中持久化的结果相一致
+  - 增加了专门用来持久化回测结果的自定义文件格式，兼顾了可读性和序列化能力
+
+5.6.5
+==================
+- submit_order 支持 TWAPOrder、VWAPOrder 下单
+- 修复 reits 合约没有进行分红处理的问题
+- 修复 rqalpha --plot 偶发的无法正常运行的问题
+
+5.6.4
+==================
+- 适配 FutureArbitrage Instrument type
+- portfolio.csv 文件中的超额序列拆分为算术超额和几何超额
+
+5.6.3
+==================
+- 回测结果的 portfolio 文件中增加基准、超额序列
+- withdraw/deposit 支持盘前盘后执行
+
+5.6.2
+==================
+- 优化涨跌停判断逻辑
+- 优化 numpy 版本限制
+
+5.6.1
+==================
+- 回测支持场内交易 REITs
+
+5.6.0
+==================
+- instrument 兼容 REITs 类型合约
+- 兼容 python==3.13
+
+5.5.4
+==================
+- 修复 get_securities_margin 传入 XSHE/XSHG、sz/sh 报错的问题
+
+5.5.2
+==================
+- 修复初始化持仓设置为''的bug
+- 修正接口定义
+
+5.5.1
+==================
+- 修复初始化持仓相关问题
+
+5.5.0
+==================
+- **修复复合基准收益率计算错误的bug**：修复当使用多个标的作为基准（如 399370.XSHE:0.5,399371.XSHE:0.5）时，基准收益率计算错误的问题。该bug在5.4.0版本中引入，会导致基准总收益率被错误地放大。
+- 支持负权重指数作为基准
+- 支持NULL作为基准标的
+- 修复order_target_portfolio由于交易费用导致资金不够用的问题
+- 优化order_target_portfolio相关API
+- 修复多线程和循环运行多个策略时rqdatac没有正常初始化问题
+- 更新bundle数据支持将错误统一输出
+- 修改算法单拒单原因
+
+5.4.2
+==================
+- 修复 order_target_portfolio 运行出现资金不足的问题
+- 优化更新 bundle 数据的流程
+
+5.4.1
+==================
+- 调整拆分送股的逻辑（拆分时产生不足 1 股的情况，调整为四舍五入）
+
+5.4.0
+==================
+- 优化 bundle 数据过旧的提示
+- 优化进行目标仓位调仓时下单失败的提示
+- 修复开启多线程时抛异常的问题
+
+5.3.11
+==================
+- 修复增量回测报错的问题
+
+5.3.10
+==================
+- 下单 API 在创建订单失败时，新增发布 ORDER_CREATION_REJECT 事件
+- Excel 报告引入压力测试期表现
+- 支持基准合约在上市前的行情（主要为指数）
+
+5.3.9
+==================
+- Excel 报告的年度指标新增 alpha 和 beta
+- 修复买入标的时资金可能为负的问题
+
+5.3.8
+==================
+- 修复部分期货获取 tick_size 报错的问题
+- 修复期货在交割日期 trading_pnl 数值异常的问题
+
+5.3.7
+==================
+- 分红再投资产生交易流水事件
+- 修复获取 tick_size 报错的问题
+
+5.3.6
+==================
+- 兼容 rqdata==3.0
+- 修复 init_positions 设置空头仓位时数值出错的问题
+
+5.3.5
+==================
+- 期货回测支持使用 rqdatac 提供的时间序列费率和保证金费率数据
+- 印花税费率新增 PIT 模式
+- 兼容 python==3.12
+
 5.3.3
 ==================
 - 修复平今数量的计算异常
@@ -987,7 +1357,7 @@ RQAlpha 4.x 相对于 3.x 版本进行了部分重构，重构的核心目标是
 2.2.2
 ==================
 
-- 增加 :code:`run_file` | :code:`run_code` | :code:`run_func` API, 详情请参见 `多种方式运行策略 <http://rqalpha.io/zh_CN/latest/intro/run_algorithm.html>`_
+- 增加 :code:`run_file` | :code:`run_code` | :code:`run_func` API, 详情请参见 `多种方式运行策略 <http://rqalpha.readthedocs.io/zh_CN/latest/intro/run_algorithm.html>`_
 - Breaking Change: 更改 :code:`AbstractStrategyLoader:load` 函数的传入参数，现在不需要 :code:`strategy` 了。
 - 增加 :code:`UserFuncStrategyLoader` 类
 - 根据 `Issue 116 <https://github.com/ricequant/rqalpha/issues/116>`_ 增加如下内容:

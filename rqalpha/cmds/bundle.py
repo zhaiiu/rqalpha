@@ -17,15 +17,14 @@ import shutil
 import tarfile
 import tempfile
 import time
-import datetime
 import dateutil
 import sys
 
 import click
 import requests
-import six
 import h5py
 
+from rqalpha.utils.datetime_func import china_today
 from rqalpha.utils.i18n import gettext as _
 
 from rqalpha.cmds.entry import cli
@@ -58,7 +57,13 @@ def create_bundle(data_bundle_path, rqdatac_uri, compression, concurrency):
 
     os.makedirs(os.path.join(data_bundle_path, 'bundle'), exist_ok=True)
     from rqalpha.data.bundle import update_bundle as update_bundle_
-    update_bundle_(os.path.join(data_bundle_path, 'bundle'), True, compression, concurrency)
+    from rqalpha.data.bundle.utils import get_error_list
+    errors = update_bundle_(os.path.join(data_bundle_path, 'bundle'), True, compression, concurrency)
+    if errors:
+        click.echo(_("Bundle data was not fully updated successfully. Details are as follows:"))
+        for error in errors:
+            click.echo(error)
+        sys.exit(1)
 
 
 @cli.command(help=_("Update bundle using RQDatac"))
@@ -90,8 +95,12 @@ def update_bundle(data_bundle_path, rqdatac_uri, compression, concurrency):
         return 1
 
     from rqalpha.data.bundle import update_bundle as update_bundle_
-    succeed = update_bundle_(os.path.join(data_bundle_path, 'bundle'), False, compression, concurrency)
-    if not succeed:
+    from rqalpha.data.bundle.utils import get_error_list
+    errors = update_bundle_(os.path.join(data_bundle_path, 'bundle'), False, compression, concurrency)
+    if errors:
+        click.echo(_("Bundle data was not fully updated successfully. Details are as follows:"))
+        for error in errors:
+            click.echo(error)
         sys.exit(1)
 
 
@@ -106,7 +115,7 @@ def download_bundle(data_bundle_path, confirm):
         data_bundle_path = os.path.abspath(os.path.join(data_bundle_path, './bundle/'))
     if (confirm and os.path.exists(data_bundle_path) and data_bundle_path != default_bundle_path and
             os.listdir(data_bundle_path)):
-        click.confirm(_(u"""
+        click.confirm(_("""
     [WARNING]
     Target bundle path {data_bundle_path} is not empty.
     The content of this folder will be REMOVED before updating.
@@ -124,7 +133,7 @@ def download_bundle(data_bundle_path, confirm):
     tar.extractall(data_bundle_path)
     tar.close()
     os.remove(tmp)
-    six.print_(_(u"Data bundle download successfully in {bundle_path}").format(bundle_path=data_bundle_path))
+    print(_("Data bundle download successfully in {bundle_path}").format(bundle_path=data_bundle_path))
 
 
 @cli.command(help=_("Check bundle"))
@@ -137,11 +146,11 @@ CDN_URL = 'http://bundle.assets.ricequant.com/bundles_v4/rqbundle_%04d%02d.tar.b
 
 
 def get_exactly_url():
-    day = datetime.date.today()
+    day = china_today()
     proxy_uri = os.environ.get('RQALPHA_PROXY')
     while True:  # get exact url
         url = CDN_URL % (day.year, day.month)
-        six.print_(_(u"try {} ...").format(url))
+        print(_("try {} ...").format(url))
         r = requests.get(url, stream=True, proxies={'http': proxy_uri, 'https': proxy_uri})
         if r.status_code == 200:
             return url, int(r.headers.get('content-length'))
@@ -153,7 +162,7 @@ def download(out, total_length, url):
     retry_interval = 3
     retry_times = 5
     proxy_uri = os.environ.get('RQALPHA_PROXY')
-    with click.progressbar(length=total_length, label=_(u"downloading ...")) as bar:
+    with click.progressbar(length=total_length, label=_("downloading ...")) as bar:
         for i in range(retry_times):
             try:
                 headers = {'Range': "bytes={}-".format(bar.pos)}
@@ -167,7 +176,7 @@ def download(out, total_length, url):
                     return True  # Download complete . exit
             except requests.exceptions.RequestException:
                 if i < retry_times - 1:
-                    six.print_(_("\nDownload failed, retry in {} seconds.".format(retry_interval)))
+                    print(_("\nDownload failed, retry in {} seconds.".format(retry_interval)))
                     time.sleep(retry_interval)
                 else:
                     raise
@@ -201,4 +210,3 @@ def check_bundle_data(data_bundle_path):
         click.echo(_("bundle's day bar is incomplete, please update bundle"))
     else:
         click.echo(_("good bundle's day bar"))
-

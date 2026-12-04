@@ -17,7 +17,7 @@
 from typing import Optional
 
 from rqalpha.interface import AbstractFrontendValidator
-from rqalpha.const import POSITION_EFFECT
+from rqalpha.const import POSITION_EFFECT, DEFAULT_ACCOUNT_TYPE
 from rqalpha.model.order import Order
 from rqalpha.portfolio.account import Account
 from rqalpha.environment import Environment
@@ -26,9 +26,9 @@ from rqalpha.utils.i18n import gettext as _
 
 
 def validate_cash(env: Environment, order: Order, cash: float) -> Optional[str]:
-    instrument = env.data_proxy.instrument(order.order_book_id)
+    instrument = env.data_proxy.instrument_not_none(order.order_book_id)
     cost_money = instrument.calc_cash_occupation(order.frozen_price, order.quantity, order.position_direction, order.trading_datetime.date())
-    cost_money += env.get_order_transaction_cost(order)
+    cost_money += order.estimated_transaction_cost
     if cost_money <= cash:
         return None
     reason = _("Order Creation Failed: not enough money to buy {order_book_id}, needs {cost_money:.2f},"
@@ -40,13 +40,14 @@ def validate_cash(env: Environment, order: Order, cash: float) -> Optional[str]:
 
 
 class CashValidator(AbstractFrontendValidator):
-    def __init__(self, env):
+    def __init__(self, env: Environment):
         self._env = env
 
     def validate_cancellation(self, order: Order, account: Optional[Account] = None) -> Optional[str]:
         return None
-    
+
     def validate_submission(self, order: Order, account: Optional[Account] = None) -> Optional[str]:
         if (account is None) or (order.position_effect != POSITION_EFFECT.OPEN):
             return None
-        return validate_cash(self._env, order, account.cash)
+        # TODO：分别计算 A H 股的可用资金
+        return validate_cash(self._env, order, account.available_cash_for(order.instrument))

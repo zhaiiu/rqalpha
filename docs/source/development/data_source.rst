@@ -281,7 +281,7 @@ RQAlpha 不限制本地运行的策略调使用哪些库，因此您可以直接
 您如果想要替换，可以使用如下两种方式:
 
 *   写脚本将自有数据源按照相同的格式生成对应的文件，并进行文件替换。
-*   实现 `AbstractDataSource <http://rqalpha.io/zh_CN/latest/development/basic_concept.html#datasource>`_ 对应的接口，您可以继承 `BaseDataSource <https://github.com/ricequant/rqalpha/blob/develop/rqalpha/data/base_data_source.py>`_ 并 override 对应的接口即可完成替换。
+*   实现 `AbstractDataSource <http://rqalpha.readthedocs.io/zh_CN/latest/development/basic_concept.html#datasource>`_ 对应的接口，您可以继承 `BaseDataSource <https://github.com/ricequant/rqalpha/blob/develop/rqalpha/data/base_data_source.py>`_ 并 override 对应的接口即可完成替换。
 
 
 行情数据 - 五十行代码接入 tushare 行情数据
@@ -394,12 +394,12 @@ TushareKDataMod 的作用是使用 tushare 提供的k线数据替换 data_bundle
                 return super(TushareKDataSource, self).get_bar(instrument, dt, frequency)
             else:
                 # 注意传入的 fields 参数可能会有不同的数据类型
-                if isinstance(fields, six.string_types):
+                if isinstance(fields, str):
                     fields = [fields]
                 fields = [field for field in fields if field in bar_data.columns]
 
                 # 这样转换格式会导致返回值的格式与默认 DataSource 中该方法的返回值格式略有不同。欢迎有兴趣的开发者提交代码进行修改。
-                return bar_data[fields].as_matrix()
+                return bar_data[fields].values
 
 最后是 :code:`available_data_range` 函数
 
@@ -416,7 +416,6 @@ TushareKDataMod 的作用是使用 tushare 提供的k线数据替换 data_bundle
 
 .. code-block:: python3
 
-    import six
     import tushare as ts
     from datetime import date
     from dateutil.relativedelta import relativedelta
@@ -464,11 +463,11 @@ TushareKDataMod 的作用是使用 tushare 提供的k线数据替换 data_bundle
             if bar_data is None or bar_data.empty:
                 return super(TushareKDataSource, self).get_bar(instrument, dt, frequency)
             else:
-                if isinstance(fields, six.string_types):
+                if isinstance(fields, str):
                     fields = [fields]
                 fields = [field for field in fields if field in bar_data.columns]
 
-                return bar_data[fields].as_matrix()
+                return bar_data[fields].values
 
         def available_data_range(self, frequency):
             return date(2005, 1, 1), date.today() - relativedelta(days=1)

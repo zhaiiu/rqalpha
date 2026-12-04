@@ -208,5 +208,33 @@ class EXCHANGE(CustomEnum):
 
 # noinspection PyPep8Naming
 class TRADING_CALENDAR_TYPE(CustomEnum):
-    EXCHANGE = "EXCHANGE"
+    CN_STOCK = "CN_STOCK"
+    HK_STOCK = "HK_STOCK"
+    SOUTHBOUND = "SOUTHBOUND"
     INTER_BANK = "INTERBANK"
+
+# backward compatible
+TRADING_CALENDAR_TYPE.EXCHANGE = TRADING_CALENDAR_TYPE.CN_STOCK
+
+
+class MarketEnumMeta(CustomEnumMeta):
+    def __getitem__(cls, item):
+        if isinstance(item, str):
+            item = item.upper()
+        return super(MarketEnumMeta, cls).__getitem__(item)
+
+
+class MARKET(CustomEnum, metaclass=MarketEnumMeta):
+    CN = "CN"
+    HK = "HK"
+
+    @classmethod
+    def _missing_(cls, value):
+        if isinstance(value, str):
+            return cls._value2member_map_.get(value.upper())
+        return None
+
+
+class TAX_TYPE(CustomEnum):
+    CAPITAL_GAINS = "capital_gains"  # 资本收益税（含增值税、附加税等）
+    DIVIDEND = "dividend"            # 红利税

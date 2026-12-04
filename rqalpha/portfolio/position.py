@@ -18,10 +18,11 @@
 from collections import UserDict, deque
 from datetime import date
 from decimal import Decimal
-from typing import Dict, Iterable, Tuple, Optional, Deque, List
+from typing import Dict, Iterable, Tuple, Optional, Deque, List, Union
 
-from rqalpha.const import POSITION_DIRECTION, POSITION_EFFECT
+from rqalpha.const import POSITION_DIRECTION, POSITION_EFFECT, MARKET
 from rqalpha.environment import Environment
+from rqalpha.utils.exception import InstrumentNotFound
 from rqalpha.interface import AbstractPosition
 from rqalpha.model.instrument import Instrument
 from rqalpha.model.order import Order
@@ -30,6 +31,7 @@ from rqalpha.utils import is_valid_price
 from rqalpha.utils.i18n import gettext as _
 from rqalpha.utils.repr import PropertyReprMeta, property_repr
 from rqalpha.utils.logger import user_system_log
+from rqalpha.utils.class_helper import cached_property
 
 
 def new_position_meta():
@@ -62,22 +64,31 @@ class Position(AbstractPosition, metaclass=PositionMeta):
     # 用于注册该 Position 类型适用的 instrument_type
     __instrument_types__ = []
 
-    def __new__(cls, order_book_id, direction, init_quantity=0, init_price=None):
+    def __new__(cls, instrument, direction, init_quantity=0, init_price=None):
         if cls == Position:
-            ins_type = Environment.get_instance().data_proxy.instrument(order_book_id).type
+            env = Environment.get_instance()
+            if isinstance(instrument, str):  # FIXME: 此前的参数为 order_book_id，是一个 str 类型，需要先向前兼容后逐步去掉对 str 的支持
+                instrument = env.data_proxy.get_instrument_history(instrument)[-1]
             try:
-                position_cls = POSITION_TYPE_MAP[ins_type]
+                position_cls = POSITION_TYPE_MAP[instrument.type]
             except KeyError:
                 raise NotImplementedError("")
-            return position_cls.__new__(position_cls, order_book_id, direction, init_quantity, init_price)
+            return position_cls.__new__(position_cls, instrument, direction, init_quantity, init_price)
         else:
             return object.__new__(cls)
 
-    def __init__(self, order_book_id, direction, init_quantity=0, init_price=None):
+    def __init__(self, instrument: Union[Instrument, str], direction: POSITION_DIRECTION, init_quantity=0, init_price=None):
         self._env = Environment.get_instance()
 
-        self._order_book_id = order_book_id
-        self._instrument = self._env.data_proxy.instrument(order_book_id)  # type: Instrument
+        if isinstance(instrument, str):  # FIXME: 此前的参数为 order_book_id，是一个 str 类型，需要先向前兼容后逐步去掉对 str 的支持
+            instruments = self._env.data_proxy.get_instrument_history(instrument, self._env.trading_dt)
+            if not instruments:
+                raise InstrumentNotFound(_("No instruments found at {dt}: {id_or_sym}").format(dt=self._env.trading_dt, id_or_sym=instrument))
+            # 获取已上市合约中的最新一个，即使该合约已退市也能获取到，这是为了兼容 get_position 可获取已退市合约的 position 对象的历史行为
+            instrument = instruments[-1]
+
+        self._instrument = instrument
+        self._order_book_id = instrument.order_book_id
         self._direction = direction
 
         self._quantity = init_quantity
@@ -96,66 +107,75 @@ class Position(AbstractPosition, metaclass=PositionMeta):
         if init_quantity:
             self._queue.handle_trade(init_quantity, self._env.trading_dt.date())
 
+    def __bool__(self):
+        return bool(self.quantity != 0 or self.equity != 0)
+
     @property
-    def order_book_id(self):
-        # type: () -> str
+    def order_book_id(self) -> str:
         return self._order_book_id
 
     @property
-    def direction(self):
-        # type: () -> POSITION_DIRECTION
+    def direction(self) -> POSITION_DIRECTION:
         return self._direction
 
     @property
-    def quantity(self):
-        # type: () -> int
+    def quantity(self) -> int:
         return self._quantity
 
     @property
-    def transaction_cost(self):
-        # type: () -> float
+    def transaction_cost(self) -> float:
         return self._transaction_cost
 
     @property
-    def avg_price(self):
-        # type: () -> float
+    def avg_price(self) -> float:
         return self._avg_price
 
     @property
-    def trading_pnl(self):
-        # type: () -> float
+    def trading_pnl(self) -> float:
+        """
+        交易盈亏
+        即当日所做的交易相比使用最新价交易产生的盈亏
+
+        买方向：sum(t.quantity * (last_price - t.price) for t in trades)
+        卖方向：sum(t.quantity * (t.price - last_price) for t in trades)
+
+        direction = 1 if buy else -1
+        trading_pnl 
+            = sum(t.quantity * (last_price - t.price) * direction for t in trades)
+            = sum(t.quantity * last_price * direction for t in trades) - sum(t.quantity * t.price * direction for t in trades)
+            = net_trade_quantity * last_price * direction - sum(t.quantity * t.price * direction for t in trades)
+        
+        trade_cost = sum(t.quantity * t.price * direction for t in trades)
+        trading_pnl = net_trade_quantity * last_price * direction - trade_cost
+        """
         trade_quantity = self._quantity - self._logical_old_quantity
         return (trade_quantity * self.last_price - self._trade_cost) * self._direction_factor
 
     @property
-    def position_pnl(self):
-        # type: () -> float
+    def position_pnl(self) -> float:
         if self._logical_old_quantity:
             return self._logical_old_quantity * (self.last_price - self.prev_close) * self._direction_factor
         else:
             return 0
 
     @property
-    def pnl(self):
-        # type: () -> float
+    def pnl(self) -> float:
         """
         返回该持仓的累积盈亏
         """
         return (self.last_price - self.avg_price) * self._quantity * self._direction_factor
 
     @property
-    def market_value(self):
-        # type: () -> float
+    def market_value(self) -> float:
         return self.last_price * self._quantity if self._quantity else 0
 
     @property
-    def equity(self):
-        # type: () -> float
+    def equity(self) -> float:
         return self.last_price * self._quantity if self._quantity else 0
 
     @property
-    def prev_close(self):
-        # type: () -> float
+    def prev_close(self) -> float:
+        # （前复权过的）昨收价
         if not is_valid_price(self._prev_close):
             self._prev_close = self._env.data_proxy.get_prev_close(self._order_book_id, self._env.trading_dt)
             if not is_valid_price(self._prev_close):
@@ -163,17 +183,18 @@ class Position(AbstractPosition, metaclass=PositionMeta):
         return self._prev_close
 
     @property
-    def last_price(self):
-        # type: () -> float
+    def last_price(self) -> float:
         if not is_valid_price(self._last_price):
             self._last_price = self._env.data_proxy.get_last_price(self._order_book_id)
             if not is_valid_price(self._last_price):
+                # 如果是未上市的仓位，则直接返回 0
+                if self._instrument.listed_date > self._env.trading_dt:
+                    return 0
                 user_system_log.warn("invalid last price of {}: {}".format(self._order_book_id, self._last_price))
         return self._last_price
 
     @property
-    def closable(self):
-        # type: () -> int
+    def closable(self) -> int:
         """
         可平仓位
         """
@@ -183,11 +204,14 @@ class Position(AbstractPosition, metaclass=PositionMeta):
         return self._quantity - order_quantity
 
     @property
-    def today_closable(self):
-        # type: () -> int
+    def today_closable(self) -> int:
         return self._quantity - self._old_quantity - sum(
             o.unfilled_quantity for o in self._open_orders if o.position_effect == POSITION_EFFECT.CLOSE_TODAY
         )
+
+    @cached_property
+    def market(self) -> MARKET:
+        return self._instrument.market
 
     def get_state(self):
         """"""
@@ -217,8 +241,7 @@ class Position(AbstractPosition, metaclass=PositionMeta):
         self._prev_close = state.get("prev_close")
         self._queue.set_sate(state.get("position_queue", []))
 
-    def before_trading(self, trading_date):
-        # type: (date) -> float
+    def before_trading(self, trading_date: date) -> float:
         # 返回该阶段导致总资金的变化量
         self._old_quantity = self._quantity
         self._logical_old_quantity = self._old_quantity
@@ -227,34 +250,39 @@ class Position(AbstractPosition, metaclass=PositionMeta):
         self._prev_close = None
         return 0
 
-    def apply_trade(self, trade):
-        # type: (Trade) -> float
-        # 返回总资金的变化量
+    def _update_costs(self, trade: Trade):
         self._transaction_cost += trade.transaction_cost
         if trade.position_effect == POSITION_EFFECT.OPEN:
-            self._queue.handle_trade(trade.last_quantity, self._env.trading_dt.date())
+            self._trade_cost += trade.last_price * trade.last_quantity
+        else:
+            self._trade_cost -= trade.last_price * trade.last_quantity
+
+    def apply_trade(self, trade: Trade) -> Tuple[float, float]:
+        # return: (总资金的变化量, 增值税基变化量)
+        self._update_costs(trade)
+        if trade.position_effect == POSITION_EFFECT.OPEN:
+            close_details = self._queue.handle_trade(trade.last_quantity, self._env.trading_dt.date())
+            self._after_position_queue_updated(trade, close_details)
             if self._quantity < 0:
                 self._avg_price = trade.last_price if self._quantity + trade.last_quantity > 0 else 0
             else:
                 cost = self._quantity * self._avg_price + trade.last_quantity * trade.last_price
                 self._avg_price = cost / (self._quantity + trade.last_quantity)
             self._quantity += trade.last_quantity
-            self._trade_cost += trade.last_price * trade.last_quantity
-            return (-1 * trade.last_price * trade.last_quantity) - trade.transaction_cost
+            return (-1 * trade.last_price * trade.last_quantity) - trade.transaction_cost, 0
         elif trade.position_effect == POSITION_EFFECT.CLOSE:
             # 先平昨，后平今
-            self._queue.handle_trade(-trade.last_quantity, self._env.trading_dt.date())
+            close_details = self._queue.handle_trade(-trade.last_quantity, self._env.trading_dt.date())
+            self._after_position_queue_updated(trade, close_details)
             self._old_quantity -= min(trade.last_quantity, self._old_quantity)
             self._quantity -= trade.last_quantity
-            self._trade_cost -= trade.last_price * trade.last_quantity
-            return trade.last_price * trade.last_quantity - trade.transaction_cost
+            return trade.last_price * trade.last_quantity - trade.transaction_cost, 0
         else:
             raise NotImplementedError("{} does not support position effect {}".format(
                 self.__class__.__name__, trade.position_effect
             ))
 
-    def settlement(self, trading_date):
-        # type: (date) -> float
+    def settlement(self, trading_date: date) -> float:
         # 返回该阶段导致总资金的变化量以及反映该阶段引起其他持仓变化的虚拟交易，虚拟交易用于换代码，转股等操作
         return 0
 
@@ -265,8 +293,7 @@ class Position(AbstractPosition, metaclass=PositionMeta):
         return 0
 
     @property
-    def position_queue(self):
-        # type: () -> deque[tuple[date, int]]
+    def position_queue(self) -> Deque[Tuple[date, int]]:
         """
         获取持仓队列，返回每笔持仓的开仓时间和数量
         格式为 [(开仓日期, 持仓数量), ...]
@@ -274,11 +301,17 @@ class Position(AbstractPosition, metaclass=PositionMeta):
         return self._queue.queue
 
     @property
-    def _open_orders(self):
-        # type: () -> Iterable[Order]
+    def _open_orders(self) -> Iterable[Order]:
         for order in self._env.broker.get_open_orders(self.order_book_id):
             if order.position_direction == self._direction:
                 yield order
+
+    @property
+    def instrument(self) -> Instrument:
+        return self._instrument
+
+    def _after_position_queue_updated(self, trade: Trade, close_details: List[Tuple[date, int]]):
+        pass
 
 
 class PositionQueue:
@@ -288,9 +321,10 @@ class PositionQueue:
     def set_sate(self, state: List[Tuple[date, int]]):
         self._queue = deque(state)
 
-    def handle_trade(self, delta_quantity, trading_date: date, close_today: bool = False):
+    def handle_trade(self, delta_quantity, trading_date: date, close_today: bool = False) -> List[Tuple[date, int]]:
+        close_details = []
         if delta_quantity == 0:
-            return
+            return close_details
         if self._queue and self._queue[0][1] * delta_quantity < 0:
             # 从正平仓到负或者从负平仓到正
             if close_today:
@@ -298,19 +332,23 @@ class PositionQueue:
                 d, qty_in_queue = self._queue[-1]
                 if d >= trading_date:
                     if abs(qty_in_queue) <= abs(delta_quantity):
+                        close_details.append((d, -qty_in_queue))
                         delta_quantity += qty_in_queue
                         self._queue.pop()
                     else:
+                        close_details.append((d, delta_quantity))
                         self._queue[-1] = (d, qty_in_queue + delta_quantity)
                         delta_quantity = 0
             while delta_quantity and self._queue:
                 d, qty_in_queue = self._queue[0]
                 if abs(qty_in_queue) <= abs(delta_quantity):
                     # 当前持仓批次全部平掉
+                    close_details.append((d, -qty_in_queue))
                     delta_quantity += qty_in_queue
                     self._queue.popleft()
                 else:
                     # 当前持仓批次部分平掉
+                    close_details.append((d, delta_quantity))
                     self._queue[0] = (d, qty_in_queue + delta_quantity)
                     delta_quantity = 0
             if delta_quantity != 0:
@@ -325,6 +363,7 @@ class PositionQueue:
             else:
                 # 当日首次开仓
                 self._queue.append((trading_date, delta_quantity))
+        return close_details
 
     def handle_split(self, ratio: Decimal, expected_quantity):
         self._queue = deque(

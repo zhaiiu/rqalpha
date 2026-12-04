@@ -13,8 +13,7 @@ rqalpha.system.log
 *.so
 *.pyc
 build/
-bundle/
-bundle
+/bundle/
 persist/
 .coverage
 .tox
@@ -22,3 +21,6 @@ rqalpha_test_coverage_report/
 .tmp.pkl
 .env
 .DS_Store
+rqalpha/_version.py
+
+.claude/settings.local.json

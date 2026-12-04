@@ -15,20 +15,20 @@
 #         在此前提下，对本软件的使用同样需要遵守 Apache 2.0 许可，Apache 2.0 许可与本许可冲突之处，以本许可为准。
 #         详细的授权流程，请联系 public@ricequant.com 获取。
 
+import operator
 from itertools import chain
 from datetime import date
 from typing import Callable, Dict, Iterable, List, Optional, Union, Tuple
 
-import six
-from rqalpha.const import POSITION_DIRECTION, POSITION_EFFECT, DEFAULT_ACCOUNT_TYPE, DAYS_CNT
+from rqalpha.const import POSITION_DIRECTION, POSITION_EFFECT, DEFAULT_ACCOUNT_TYPE, DAYS_CNT, MARKET, TAX_TYPE
 from rqalpha.environment import Environment
 from rqalpha.core.events import EVENT
-from rqalpha.model.order import Order, OrderStyle
-from rqalpha.model.trade import Trade
-from rqalpha.utils.class_helper import deprecated_property
+from rqalpha.model import Order, OrderStyle, Trade, Instrument
+from rqalpha.utils import is_valid_price
 from rqalpha.utils.functools import lru_cache
 from rqalpha.utils.i18n import gettext as _
 from rqalpha.utils.logger import user_system_log
+from rqalpha.utils.exception import InstrumentNotFound
 from rqalpha.portfolio.position import Position, PositionProxyDict
 from rqalpha.mod.rqalpha_mod_sys_accounts.position_model import FuturePosition
 
@@ -57,19 +57,25 @@ class Account(metaclass=AccountMeta):
     ]
 
     def __init__(
-            self, account_type: str, total_cash: float, init_positions: Dict[str, Tuple[int, Optional[float]]],
-            financing_rate: float
+            self,
+            account_type: str,
+            total_cash: float,
+            init_positions: Dict[str, int],
+            financing_rate: float,
+            env: Environment
     ):
         self._type = account_type
+        self._env = env
+        self._market = MARKET(getattr(env.config.base, "market", MARKET.CN))
+
+        # 现金项币种均为人民币
         self._total_cash = total_cash  # 包含保证金的总资金
-        self._env = Environment.get_instance()
+        self._frozen_cash = 0
+        self._cash_liabilities = 0      # 现金负债
 
         self._positions: Dict[str, Dict[POSITION_DIRECTION, Position]] = {}
         self._backward_trade_set = set()
-        self._frozen_cash = 0
         self._pending_deposit_withdraw: List[Tuple[date, float]] = []
-
-        self._cash_liabilities = 0      # 现金负债
 
         self.register_event()
 
@@ -80,10 +86,22 @@ class Account(metaclass=AccountMeta):
         # 融资利率/年
         self._financing_rate = financing_rate
 
-        for order_book_id, (init_quantity, init_price) in init_positions.items():
+        prev_date = self._env.data_proxy.get_previous_trading_date(self._env.trading_dt)
+        for order_book_id, init_quantity in init_positions.items():
             position_direction = POSITION_DIRECTION.LONG if init_quantity > 0 else POSITION_DIRECTION.SHORT
             init_quantity = abs(init_quantity) if init_quantity < 0 else init_quantity
-            self._get_or_create_pos(order_book_id, position_direction, init_quantity, init_price)
+            init_price: float = self._env.data_proxy.get_bar(order_book_id, prev_date).close  # type: ignore
+            if not is_valid_price(init_price):
+                raise ValueError(_("invalid init position {order_book_id}: no valid price at {date}").format(
+                    order_book_id=order_book_id, date=prev_date
+                ))
+            self._get_or_create_pos(order_book_id, position_direction, init_quantity, init_price=init_price)
+
+        # 增值税和红利税
+        self._capital_gains_tax = 0
+        self._dividend_tax = 0
+
+        self._partial_fill_on_insufficient_cash = getattr(env.config.base, "partial_fill_on_insufficient_cash", False)
 
     def __repr__(self):
         positions_repr = {}
@@ -97,9 +115,6 @@ class Account(metaclass=AccountMeta):
 
     def register_event(self):
         event_bus = self._env.event_bus
-        event_bus.add_listener(
-            EVENT.TRADE, lambda e: self.apply_trade(e.trade, e.order) if e.account == self else None
-        )
         event_bus.add_listener(EVENT.ORDER_PENDING_NEW, self._on_order_pending_new)
         event_bus.add_listener(EVENT.ORDER_UNSOLICITED_UPDATE, self._on_order_unsolicited_update)
         event_bus.add_listener(EVENT.ORDER_CANCELLATION_PASS, self._on_order_unsolicited_update)
@@ -138,7 +153,7 @@ class Account(metaclass=AccountMeta):
                 else:
                     position.set_state(positions_state[direction.lower()])
 
-    def fast_forward(self, orders=None, trades=None):
+    def fast_forward(self, orders: Optional[List[Order]] = None, trades: Optional[List[Trade]] = None):
         if trades:
             close_trades = []
             # 先处理开仓
@@ -156,11 +171,15 @@ class Account(metaclass=AccountMeta):
         # 计算 Frozen Cash
         if orders:
             self._frozen_cash = sum(
-                order.unfilled_quantity * order.quantity / order.init_frozen_cash for order in orders if
-                order.is_active())
+                self._remaining_frozen_cash_of_order(order) for order in orders if order.is_active()
+            )
 
-    def get_positions(self):
-        # type: () -> Iterable[Position]
+    def _remaining_frozen_cash_of_order(self, order: Order):
+        if order.init_frozen_cash == 0:
+            return 0
+        return order.unfilled_quantity / order.quantity * order.init_frozen_cash
+
+    def get_positions(self) -> Iterable[Position]:
         """
         获取所有持仓对象列表，
         """
@@ -179,7 +198,25 @@ class Account(metaclass=AccountMeta):
         try:
             return self._positions[order_book_id][direction]
         except KeyError:
-            return Position(order_book_id, direction)
+            # 用户获取的仓位可能是非 Active 的标的，因此需要支持获取已退市或待上市的合约
+            # 优先级为：上市中的合约 -> 已退市的合约 -> 待上市的合约
+            try:
+                instrument = self._env.data_proxy.get_active_instrument(order_book_id, self._env.trading_dt)  # 上市中的合约
+            except InstrumentNotFound:
+                instruments = self._env.data_proxy.get_instrument_history(order_book_id, self._env.trading_dt)
+                if instruments:
+                    instrument = instruments[-1]  # 已退市的合约
+                else:
+                    instruments = self._env.data_proxy.get_instrument_history(order_book_id)
+                    if not instruments:
+                        raise
+                    instrument = instruments[0]  # 待上市的合约
+                user_system_log.warning(
+                    _("{order_book_id} is not active on {trading_dt}, historical instrument information will be used to return an empty position.").format(
+                        order_book_id=order_book_id, trading_dt=self._env.trading_dt
+                    )
+                )
+            return self._init_position(instrument, direction, 0, None)
 
     def calc_close_today_amount(self, order_book_id, trade_amount, position_direction, position_effect):
         return self._get_or_create_pos(order_book_id, position_direction).calc_close_today_amount(trade_amount, position_effect)
@@ -191,51 +228,46 @@ class Account(metaclass=AccountMeta):
     @property
     @lru_cache(None)
     def positions(self):
+        user_system_log.warn(_("account.positions is deprecated, please use get_position/get_positions API instead"))
         return PositionProxyDict(self._positions)
 
     @property
-    def frozen_cash(self):
-        # type: () -> float
+    def frozen_cash(self) -> float:
         """
         冻结资金
         """
         return self._frozen_cash
 
     @property
-    def cash(self):
-        # type: () -> float
+    def cash(self) -> float:
         """
         可用资金
         """
         return self._total_cash - self.margin - self._frozen_cash
 
     @property
-    def market_value(self):
-        # type: () -> float
+    def market_value(self) -> float:
         """
         [float] 市值
         """
         return sum(p.market_value * (1 if p.direction == POSITION_DIRECTION.LONG else -1) for p in self._iter_pos())
 
     @property
-    def transaction_cost(self):
-        # type: () -> float
+    def transaction_cost(self) -> float:
         """
         总费用
         """
         return sum(p.transaction_cost for p in self._iter_pos())
 
     @property
-    def cash_liabilities(self):
-        # type: () -> float
+    def cash_liabilities(self) -> float:
         """
         现金负债
         """
         return self._cash_liabilities
 
     @property
-    def cash_liabilities_interest(self):
-        # type: () -> float
+    def cash_liabilities_interest(self) -> float:
         """
         现金负债当日的利息
         """
@@ -249,32 +281,28 @@ class Account(metaclass=AccountMeta):
         return sum(getattr(p, "margin", 0) for p in self._iter_pos())
 
     @property
-    def buy_margin(self):
-        # type: () -> float
+    def buy_margin(self) -> float:
         """
         多方向保证金
         """
-        return sum(getattr(p, "margin", 0) for p in self._iter_pos(POSITION_DIRECTION.LONG))
+        return sum(getattr(p, "margin", 0) for p in self._iter_pos(direction=POSITION_DIRECTION.LONG))
 
     @property
-    def sell_margin(self):
-        # type: () -> float
+    def sell_margin(self) -> float:
         """
         空方向保证金
         """
         return sum(getattr(p, "margin", 0) for p in self._iter_pos(POSITION_DIRECTION.SHORT))
 
     @property
-    def daily_pnl(self):
-        # type: () -> float
+    def daily_pnl(self) -> float:
         """
         当日盈亏
         """
         return self.trading_pnl + self.position_pnl - self.transaction_cost - self.cash_liabilities_interest
 
     @property
-    def position_equity(self):
-        # type: () -> float
+    def position_equity(self) -> float:
         """
         持仓总权益
         """
@@ -291,32 +319,39 @@ class Account(metaclass=AccountMeta):
         return total_value
 
     @property
-    def total_cash(self):
-        # type: () -> float
+    def total_cash(self) -> float:
         """
         账户总资金
         """
         return self._total_cash - self.margin
 
     @property
-    def position_pnl(self):
-        # type: () -> float
+    def position_pnl(self) -> float:
         """
         昨仓盈亏
         """
         return sum(p.position_pnl for p in self._iter_pos())
 
     @property
-    def trading_pnl(self):
-        # type: () -> float
+    def trading_pnl(self) -> float:
         """
         交易盈亏
         """
         return sum(p.trading_pnl for p in self._iter_pos())
 
+    def available_cash_for(self, instrument: Instrument) -> float:
+        """
+        可用于交易指定标的的资金，用于风控
+        """
+        return self.cash
+
+    @property
+    def market(self) -> MARKET:
+        return self._market
+
     def _on_before_trading(self, _):
         for order_book_id, positions in list(self._positions.items()):
-            if all(p.quantity == 0 and p.equity == 0 for p in six.itervalues(positions)):
+            if not any(positions.values()):
                 del self._positions[order_book_id]
 
         trading_date = self._env.trading_dt.date()
@@ -324,7 +359,8 @@ class Account(metaclass=AccountMeta):
             _, amount = self._pending_deposit_withdraw.pop(0)
             self._total_cash += amount
 
-        for position in self._iter_pos():
+        # 涉及到资金变动，此处只处理与账户交易市场相同的持仓
+        for position in self._iter_pos(market=self._market):
             self._total_cash += position.before_trading(trading_date)
 
         # 负债自增利息
@@ -334,10 +370,10 @@ class Account(metaclass=AccountMeta):
     def _on_settlement(self, event):
         trading_date = self._env.trading_dt.date()
 
-        for order_book_id, positions in list(self._positions.items()):
-            for position in six.itervalues(positions):
-                delta_cash = position.settlement(trading_date)
-                self._total_cash += delta_cash
+        # 涉及到资金变动，此处只处理与账户交易市场相同的持仓
+        for position in self._iter_pos(market=self._market):
+            delta_cash = position.settlement(trading_date)
+            self._total_cash += delta_cash
 
         self._backward_trade_set.clear()
 
@@ -356,14 +392,13 @@ class Account(metaclass=AccountMeta):
                 user_system_log.warn(_("Trigger Forced Liquidation, current total_value is 0"))
             self._positions.clear()
             self._total_cash = 0
-    
-    def _post_settlement(self, event):
-        # type: (EVENT) -> None
+
+    def _post_settlement(self, event: EVENT) -> None:
         """
         该事件必须在 post_settlement 中最后执行，若有其他事件要加入到 post_settlement 中，请使用 event_bus.prepend_listener 添加
         """
         for order_book_id, positions in list(self._positions.items()):
-            for position in six.itervalues(positions):
+            for position in positions.values():
                 if isinstance(position, FuturePosition):
                     position.post_settlement()
 
@@ -383,55 +418,71 @@ class Account(metaclass=AccountMeta):
         else:
             self._frozen_cash -= order.init_frozen_cash
 
-    def apply_trade(self, trade, order=None):
-        # type: (Trade, Optional[Order]) -> None
+    def apply_trade(self, trade: Trade, order: Optional[Order] = None) -> float:
+        # 返回增值税税基变化量
         if trade.exec_id in self._backward_trade_set:
-            return
+            return 0
         order_book_id = trade.order_book_id
         if order and trade.position_effect != POSITION_EFFECT.MATCH:
             if trade.last_quantity != order.quantity:
                 self._frozen_cash -= trade.last_quantity / order.quantity * order.init_frozen_cash
             else:
                 self._frozen_cash -= order.init_frozen_cash
-        if trade.position_effect == POSITION_EFFECT.MATCH:
-            delta_cash = self._get_or_create_pos(
-                order_book_id, POSITION_DIRECTION.LONG
-            ).apply_trade(trade) + self._get_or_create_pos(
-                order_book_id, POSITION_DIRECTION.SHORT
-            ).apply_trade(trade)
-            self._total_cash += delta_cash
-        else:
-            delta_cash = self._get_or_create_pos(order_book_id, trade.position_direction).apply_trade(trade)
-            self._total_cash += delta_cash
-        self._backward_trade_set.add(trade.exec_id)
 
-    def _iter_pos(self, direction=None):
-        # type: (Optional[POSITION_DIRECTION]) -> Iterable[Position]
-        if direction:
-            return (p[direction] for p in six.itervalues(self._positions))
+        def _apply(position_direction: POSITION_DIRECTION):
+            nonlocal delta_cash, delta_monthly_realized_pnl
+            apply_result = self._get_or_create_pos(order_book_id, position_direction).apply_trade(trade)
+            try:
+                delta_cash_delta, delta_monthly_realized_pnl_delta = apply_result
+            except TypeError:
+                # 向前兼容，会存在 mod 的不返回月度已实现交易变化量的情况
+                delta_cash += apply_result
+            else:
+                delta_cash += delta_cash_delta
+                delta_monthly_realized_pnl += delta_monthly_realized_pnl_delta
+
+        delta_cash = delta_monthly_realized_pnl = 0
+        if trade.position_effect == POSITION_EFFECT.MATCH:
+            for position_direction in (POSITION_DIRECTION.LONG, POSITION_DIRECTION.SHORT):
+                _apply(position_direction)
         else:
-            return chain(*[six.itervalues(p) for p in six.itervalues(self._positions)])
+            _apply(trade.position_direction)
+        self._total_cash += delta_cash
+        self._backward_trade_set.add(trade.exec_id)
+        return delta_monthly_realized_pnl
+
+    def _iter_pos(self, *, direction: Optional[POSITION_DIRECTION] = None, market: Optional[MARKET] = None) -> Iterable[Position]:
+        if direction:
+            pos_iter = (p[direction] for p in self._positions.values())
+        else:
+            pos_iter = chain(*[p.values() for p in self._positions.values()])
+        if market:
+            return (p for p in pos_iter if p.market == market)
+        else:
+            return pos_iter
+
+    def _init_position(self, instrument: Instrument, direction: POSITION_DIRECTION, init_quantity: int, init_price: Optional[float] = None) -> Position:
+        return Position(instrument, direction, init_quantity, init_price)
 
     def _get_or_create_pos(
             self,
             order_book_id: str,
             direction: Union[POSITION_DIRECTION, str],
-            init_quantity: float = 0,
-            init_price : Optional[float] = None
+            init_quantity: int = 0,
+            init_price : Optional[float] = None,
     ) -> Position:
         if order_book_id not in self._positions:
+            instrument = self._env.data_proxy.get_active_instrument(order_book_id, self._env.trading_dt)
             if direction == POSITION_DIRECTION.LONG:
                 long_quantity, short_quantity = init_quantity, 0
             else:
                 long_quantity, short_quantity = 0, init_quantity
-            positions = self._positions.setdefault(order_book_id, {
-                POSITION_DIRECTION.LONG: Position(order_book_id, POSITION_DIRECTION.LONG, long_quantity, init_price),
-                POSITION_DIRECTION.SHORT: Position(order_book_id, POSITION_DIRECTION.SHORT, short_quantity, init_price)
-            })
             if not init_price:
-                last_price = self._env.get_last_price(order_book_id)
-                for p in positions.values():
-                    p.update_last_price(last_price)
+                init_price = self._env.get_last_price(order_book_id)
+            positions = self._positions.setdefault(order_book_id, {
+                POSITION_DIRECTION.LONG: self._init_position(instrument, POSITION_DIRECTION.LONG, long_quantity, init_price),
+                POSITION_DIRECTION.SHORT: self._init_position(instrument, POSITION_DIRECTION.SHORT, short_quantity, init_price)
+            })
             if hasattr(positions[direction], "margin") and hasattr(self.__class__, "_margin"):
                 # black magic: improve performance for pure stock strategy
                 setattr(self.__class__, "margin", self.__class__._margin)
@@ -453,27 +504,26 @@ class Account(metaclass=AccountMeta):
         for order_book_id, positions in self._positions.items():
             price = self._env.get_last_price(order_book_id)
             if price == price:
-                for position in six.itervalues(positions):
+                for position in positions.values():
                     position.update_last_price(price)
 
     def _frozen_cash_of_order(self, order):
         if order.position_effect == POSITION_EFFECT.OPEN:
-            instrument = self._env.data_proxy.instrument(order.order_book_id)
-            order_cost = instrument.calc_cash_occupation(order.frozen_price, order.quantity, order.position_direction, order.trading_datetime.date())
+            if self._partial_fill_on_insufficient_cash:
+                return 0
+            order_cost = order.instrument.calc_cash_occupation(order.frozen_price, order.quantity, order.position_direction, order.trading_datetime.date())
         else:
             order_cost = 0
-        return order_cost + self._env.get_order_transaction_cost(order)
+        return order_cost + order.estimated_transaction_cost
 
-    def _management_fee(self):
-        # type: () -> float
+    def _management_fee(self) -> float:
         """计算账户管理费用"""
         if self._management_fee_rate == 0:
             return 0
         fee = self._management_fee_calculator_func(self, self._management_fee_rate)
         return fee
 
-    def register_management_fee_calculator(self, calculator):
-        # type: (Callable[[Account, float], float]) -> None
+    def register_management_fee_calculator(self, calculator: Callable[["Account", float], float]):
         """
         设置管理费用计算逻辑
         该方法需要传入一个函数
@@ -489,14 +539,12 @@ class Account(metaclass=AccountMeta):
         """
         self._management_fee_calculator_func = calculator
 
-    def set_management_fee_rate(self, rate):
-        # type: (float) -> None
+    def set_management_fee_rate(self, rate: float) -> None:
         """管理费用计算费率"""
         self._management_fee_rate = rate
 
     @property
-    def management_fees(self):
-        # type: () -> float
+    def management_fees(self) -> float:
         """该账户的管理费用总计"""
         return self._management_fees
 
@@ -534,6 +582,11 @@ class Account(metaclass=AccountMeta):
         else:
             user_system_log.warn(f"{self.type} not support finance_repay")
 
-    holding_pnl = deprecated_property("holding_pnl", "position_pnl")
-    realized_pnl = deprecated_property("realized_pnl", "trading_pnl")
-    equity = deprecated_property("equity", "position_equity")
+    def pay_taxes(self, amount: float, tax_type: TAX_TYPE):
+        if tax_type == TAX_TYPE.CAPITAL_GAINS:
+            self._capital_gains_tax += amount
+        elif tax_type == TAX_TYPE.DIVIDEND:
+            self._dividend_tax += amount
+        self._total_cash -= amount
+        if self._total_cash < 0:
+            user_system_log.warning("{} account's cash is insufficient to cover the taxes payable,and the cash balance has become negative.".format(self._type))

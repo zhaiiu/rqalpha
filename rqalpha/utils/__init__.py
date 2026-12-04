@@ -22,9 +22,11 @@ import re
 from decimal import getcontext, ROUND_FLOOR
 from datetime import time
 from typing import Optional, Mapping
+from functools import partial
 
 from contextlib import contextmanager
 import numpy as np
+import pandas as pd
 
 from rqalpha.utils.exception import CustomError, CustomException
 from rqalpha.const import EXC_TYPE, INSTRUMENT_TYPE, DEFAULT_ACCOUNT_TYPE, SIDE, POSITION_EFFECT, POSITION_DIRECTION
@@ -140,6 +142,11 @@ INST_TYPE_IN_STOCK_ACCOUNT = [
     INSTRUMENT_TYPE.REITs
 ]
 
+# 指数由指数公司计算并发布，其行情可能早于 listed_date，这类合约在上市前也可能有行情
+INST_TYPE_WITH_PRE_LISTED_QUOTES = [
+    INSTRUMENT_TYPE.INDX,
+]
+
 
 def is_night_trading(universe):
     # for compatible
@@ -193,8 +200,12 @@ def is_valid_price(price):
     return not (price is None or np.isnan(price) or price <= 0)
 
 
+def are_valid_prices(prices: pd.Series):
+    return (~(prices.isna())) & (prices > 0)
+
+
 def get_position_direction(side, position_effect):
-    # type: (SIDE, Optional[POSITION_EFFECT]) -> Optional[POSITION_DIRECTION]
+    # type: (SIDE, Optional[POSITION_EFFECT]) -> POSITION_DIRECTION
     if position_effect is None:
         return POSITION_DIRECTION.LONG
     if side == SIDE.CONVERT_STOCK:
@@ -249,3 +260,13 @@ def check_items_in_container(items, should_in, name):
             raise ValueError(
                 "{}: got invalided value {}, choose any in {}".format(name, item, should_in)
             )
+
+
+def resample_monthly(type_name: str, df: pd.DataFrame):
+    return df.resample(type_name)
+
+
+if pd.__version__ >= "2.2.0":
+    resample_monthly = partial(resample_monthly, "ME")
+else:
+    resample_monthly = partial(resample_monthly, "M")

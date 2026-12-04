@@ -17,20 +17,20 @@
 from __future__ import division
 
 import types
-from datetime import date, datetime
-from typing import Callable, List, Optional, Union, Iterable
+from datetime import date, datetime as _datetime
+from typing import Callable, List, Optional, Union, Iterable, cast, Dict
 
 import pandas as pd
 import numpy as np
-import six
 
 from rqalpha.apis import names
 from rqalpha.environment import Environment
 from rqalpha.core.execution_context import ExecutionContext
 from rqalpha.utils import is_valid_price
-from rqalpha.utils.exception import RQInvalidArgument
+from rqalpha.utils.typing import DateLike
+from rqalpha.utils.exception import RQInvalidArgument, InstrumentNotFound, MultipleInstrumentFound
 from rqalpha.utils.i18n import gettext as _
-from rqalpha.utils.arg_checker import apply_rules, verify_that
+from rqalpha.utils.arg_checker import apply_rules, verify_that, assure_that
 from rqalpha.api import export_as_api
 from rqalpha.utils.logger import user_log as logger, user_system_log, user_print
 from rqalpha.model.instrument import Instrument
@@ -60,17 +60,24 @@ export_as_api(MATCHING_TYPE, name='MATCHING_TYPE')
 export_as_api(EVENT, name='EVENT')
 
 
-def assure_instrument(id_or_ins):
-    if isinstance(id_or_ins, Instrument):
-        return id_or_ins
-    elif isinstance(id_or_ins, six.string_types):
-        return Environment.get_instance().data_proxy.instrument(id_or_ins)
-    else:
-        raise RQInvalidArgument(_(u"unsupported order_book_id type"))
-
-
 def assure_order_book_id(id_or_ins):
-    return assure_instrument(id_or_ins).order_book_id
+    if isinstance(id_or_ins, Instrument):
+        return id_or_ins.order_book_id
+    try:
+        return Environment.get_instance().data_proxy.assure_order_book_id(id_or_ins)
+    except (InstrumentNotFound, MultipleInstrumentFound) as e:
+        raise RQInvalidArgument(_("instrument {} not found").format(id_or_ins))
+
+
+def assure_active_ins_for_order_api(order_book_id: str) -> Optional[Instrument]:
+    env = Environment.get_instance()
+    try:
+        return env.data_proxy.get_active_instrument(order_book_id, env.trading_dt)
+    except (InstrumentNotFound, MultipleInstrumentFound) as e:
+        reason = _("Order Creation Failed: {order_book_id} is not listing!").format(order_book_id=order_book_id)
+        user_system_log.warn(reason)
+        env.event_bus.publish_event(Event(EVENT.ORDER_CANCELLATION_REJECT, order_book_id=order_book_id, reason=reason))
+        return None
 
 
 def cal_style(price, style, price_or_style=None):
@@ -118,8 +125,7 @@ def calc_open_close_style(price, style, price_or_style):
     EXECUTION_PHASE.AFTER_TRADING,
     EXECUTION_PHASE.SCHEDULED,
 )
-def get_open_orders():
-    # type: () -> List[Order]
+def get_open_orders() -> List[Order]:
     """
     获取当日未成交订单数据
     """
@@ -129,12 +135,19 @@ def get_open_orders():
 
 @export_as_api
 @apply_rules(
-    verify_that("id_or_ins").is_valid_instrument(),
+    assure_that("id_or_ins").is_valid_order_book_id(),
     verify_that("amount").is_number().is_greater_than(0),
     verify_that("side").is_in([SIDE.BUY, SIDE.SELL]),
 )
-def submit_order(id_or_ins, amount, side, price_or_style=None, price=None, style=None, position_effect=None):
-    # type: (Union[str, Instrument], float, SIDE, Optional[float], Optional[POSITION_EFFECT]) -> Optional[Order]
+def submit_order(
+    id_or_ins: Union[str, Instrument],
+    amount: float,
+    side: SIDE,
+    price_or_style: Optional[Union[float, OrderStyle, LimitOrder, MarketOrder, VWAPOrder, TWAPOrder]] = None,
+    price: Optional[float] = None,
+    style: Optional[OrderStyle] = None,
+    position_effect: Optional[POSITION_EFFECT] = None,
+) -> Optional[Order]:
     """
     通用下单函数，策略可以通过该函数自由选择参数下单。
 
@@ -153,26 +166,26 @@ def submit_order(id_or_ins, amount, side, price_or_style=None, price=None, style
         submit_order('RB1812', 10, SIDE.SELL, price=4000, position_effect=POSITION_EFFECT.CLOSE_TODAY)
 
     """
-    order_book_id = assure_order_book_id(id_or_ins)
+    order_book_id = cast(str, id_or_ins)
+    ins = assure_active_ins_for_order_api(order_book_id)
+    if ins is None:
+        return None
     env = Environment.get_instance()
-    if (
-            env.config.base.run_type != RUN_TYPE.BACKTEST
-            and env.get_instrument(order_book_id).type == "Future"
-    ):
+    if env.config.base.run_type != RUN_TYPE.BACKTEST and ins.type == "Future":
         if "88" in order_book_id:
             raise RQInvalidArgument(
-                _(u"Main Future contracts[88] are not supported in paper trading.")
+                _("Main Future contracts[88] are not supported in paper trading.")
             )
         if "99" in order_book_id:
             raise RQInvalidArgument(
-                _(u"Index Future contracts[99] are not supported in paper trading.")
+                _("Index Future contracts[99] are not supported in paper trading.")
             )
     style = cal_style(price, style, price_or_style)
     market_price = env.get_last_price(order_book_id)
     if not is_valid_price(market_price):
-        reason = _(u"Order Creation Failed: [{order_book_id}] No market data").format(order_book_id=order_book_id)
+        reason = _("Order Creation Failed: [{order_book_id}] No market data").format(order_book_id=order_book_id)
         env.order_creation_failed(order_book_id, reason)
-        return
+        return None
 
     amount = int(amount)
 
@@ -189,6 +202,7 @@ def submit_order(id_or_ins, amount, side, price_or_style=None, price=None, style
     if env.can_submit_order(order):
         env.broker.submit_order(order)
         return order
+    return None
 
 
 @export_as_api
@@ -202,8 +216,7 @@ def submit_order(id_or_ins, amount, side, price_or_style=None, price=None, style
     EXECUTION_PHASE.GLOBAL,
 )
 @apply_rules(verify_that("order").is_instance_of(Order))
-def cancel_order(order):
-    # type: (Order) -> Order
+def cancel_order(order: Order) -> Order:
     """
     撤单
 
@@ -226,20 +239,15 @@ def cancel_order(order):
     EXECUTION_PHASE.AFTER_TRADING,
     EXECUTION_PHASE.SCHEDULED,
 )
-@apply_rules(verify_that("id_or_symbols").are_valid_instruments())
-def update_universe(id_or_symbols):
-    # type: (Union[str, Instrument, Iterable[str], Iterable[Instrument]]) -> None
+@apply_rules(assure_that("id_or_symbols").is_valid_oid_list())
+def update_universe(id_or_symbols: Union[str, Instrument, Iterable[str], Iterable[Instrument]]):
     """
     该方法用于更新现在关注的证券的集合（e.g.：股票池）。PS：会在下一个bar事件触发时候产生（新的关注的股票池更新）效果。并且update_universe会是覆盖（overwrite）的操作而不是在已有的股票池的基础上进行增量添加。比如已有的股票池为['000001.XSHE', '000024.XSHE']然后调用了update_universe(['000030.XSHE'])之后，股票池就会变成000030.XSHE一个股票了，随后的数据更新也只会跟踪000030.XSHE这一个股票了。
 
     :param id_or_symbols: 标的物
 
     """
-    if isinstance(id_or_symbols, (six.string_types, Instrument)):
-        id_or_symbols = [id_or_symbols]
-    order_book_ids = set(
-        assure_order_book_id(order_book_id) for order_book_id in id_or_symbols
-    )
+    order_book_ids: set[str] = set(cast(list, id_or_symbols))
     if order_book_ids != Environment.get_instance().get_universe():
         Environment.get_instance().update_universe(order_book_ids)
 
@@ -255,9 +263,7 @@ def update_universe(id_or_symbols):
     EXECUTION_PHASE.SCHEDULED,
 )
 @apply_rules(verify_that("id_or_symbols").are_valid_instruments())
-def subscribe(id_or_symbols):
-    # type: (Union[str, Instrument, Iterable[str], Iterable[Instrument]]) -> None
-
+def subscribe(id_or_symbols: Union[str, Instrument, Iterable[str], Iterable[Instrument]]) -> None:
     """
     订阅合约行情。
 
@@ -271,7 +277,7 @@ def subscribe(id_or_symbols):
 
     """
     current_universe = Environment.get_instance().get_universe()
-    if isinstance(id_or_symbols, six.string_types):
+    if isinstance(id_or_symbols, str):
         order_book_id = instruments(id_or_symbols).order_book_id
         current_universe.add(order_book_id)
     elif isinstance(id_or_symbols, Instrument):
@@ -280,7 +286,7 @@ def subscribe(id_or_symbols):
         for item in id_or_symbols:
             current_universe.add(assure_order_book_id(item))
     else:
-        raise RQInvalidArgument(_(u"unsupported order_book_id type"))
+        raise RQInvalidArgument(_("unsupported order_book_id type"))
     verify_that("id_or_symbols")._are_valid_instruments("subscribe", id_or_symbols)
     Environment.get_instance().update_universe(current_universe)
 
@@ -296,9 +302,7 @@ def subscribe(id_or_symbols):
     EXECUTION_PHASE.SCHEDULED,
 )
 @apply_rules(verify_that("id_or_symbols").are_valid_instruments())
-def unsubscribe(id_or_symbols):
-    # type: (Union[str, Instrument, Iterable[str], Iterable[Instrument]]) -> None
-
+def unsubscribe(id_or_symbols: Union[str, Instrument, Iterable[str], Iterable[Instrument]]) -> None:
     """
     取消订阅合约行情。取消订阅会导致合约池内合约的减少，如果当前合约池中没有任何合约，则策略直接退出。
 
@@ -306,7 +310,7 @@ def unsubscribe(id_or_symbols):
 
     """
     current_universe = Environment.get_instance().get_universe()
-    if isinstance(id_or_symbols, six.string_types):
+    if isinstance(id_or_symbols, str):
         order_book_id = instruments(id_or_symbols).order_book_id
         current_universe.discard(order_book_id)
     elif isinstance(id_or_symbols, Instrument):
@@ -316,7 +320,7 @@ def unsubscribe(id_or_symbols):
             i = assure_order_book_id(item)
             current_universe.discard(i)
     else:
-        raise RQInvalidArgument(_(u"unsupported order_book_id type"))
+        raise RQInvalidArgument(_("unsupported order_book_id type"))
 
     Environment.get_instance().update_universe(current_universe)
 
@@ -335,8 +339,7 @@ def unsubscribe(id_or_symbols):
     verify_that("date").is_valid_date(ignore_none=True),
     verify_that("tenor").is_in(names.VALID_TENORS, ignore_none=True),
 )
-def get_yield_curve(date=None, tenor=None):
-    # type: (Optional[Union[str, date, datetime, pd.Timestamp]], str) -> pd.DataFrame
+def get_yield_curve(date: Optional[Union[str, DateLike]] = None, tenor: Optional[str] = None) -> pd.DataFrame:
     """
     获取某个国家市场指定日期的收益率曲线水平。
 
@@ -387,7 +390,7 @@ def get_yield_curve(date=None, tenor=None):
     EXECUTION_PHASE.SCHEDULED,
 )
 @apply_rules(
-    verify_that("order_book_id", pre_check=True).is_listed_instrument(),
+    assure_that("order_book_id").is_quoted_instrument(),
     verify_that("bar_count").is_instance_of(int).is_greater_than(0),
     verify_that("frequency", pre_check=True).is_valid_frequency(),
     verify_that("fields").are_valid_fields(
@@ -398,15 +401,14 @@ def get_yield_curve(date=None, tenor=None):
     verify_that("adjust_type").is_in({"pre", "none", "post"}),
 )
 def history_bars(
-        order_book_id,
-        bar_count,
-        frequency,
-        fields=None,
-        skip_suspended=True,
-        include_now=False,
-        adjust_type="pre",
-):
-    # type:(str, int, str, Optional[Union[str, List[str]]], Optional[bool], Optional[bool], Optional[str]) -> np.ndarray
+        order_book_id: str,
+        bar_count: int,
+        frequency: str,
+        fields: Optional[Union[str, List[str]]] = None,
+        skip_suspended: bool = True,
+        include_now: bool = False,
+        adjust_type: str = "pre",
+) -> np.ndarray:
     """
     获取指定合约的历史 k 线行情，同时支持日以及分钟历史数据。不能在init中调用。
 
@@ -420,6 +422,8 @@ def history_bars(
     T日before_trading            T-1日day bar
     T日handle_bar                T日day bar
     =========================   ===================================================
+
+    指数在上市前可能已经有行情数据，因此查询时点早于指数上市日期时，同样可以获取到该指数的历史行情。
 
     分钟回测获取日历史数据
 
@@ -475,7 +479,7 @@ def history_bars(
         [Out]
         [ 8.69  8.7   8.71  8.81  8.81]
     """
-    order_book_id = assure_order_book_id(order_book_id)
+    instrument = cast(Instrument, order_book_id)
     env = Environment.get_instance()
     dt = env.calendar_dt
 
@@ -506,7 +510,7 @@ def history_bars(
         fields = ["datetime", "open", "high", "low", "close", "volume"]
 
     return env.data_proxy.history_bars(
-        order_book_id,
+        instrument,
         bar_count,
         frequency,
         fields,
@@ -520,11 +524,10 @@ def history_bars(
 
 @export_as_api
 @apply_rules(
-    verify_that("order_book_id", pre_check=True).is_listed_instrument(),
+    verify_that("order_book_id", pre_check=True).is_active_instrument(),
     verify_that('count').is_instance_of(int).is_greater_than(0)
 )
-def history_ticks(order_book_id, count):
-    # type: (str, int) -> List[TickObject]
+def history_ticks(order_book_id: str, count: int) -> List[TickObject]:
     """
     获取指定合约历史（不晚于当前时间的）tick 对象，仅支持在 tick 级别的策略（回测、模拟交易、实盘）中调用。
 
@@ -559,8 +562,7 @@ def history_ticks(order_book_id, count):
     ),
     verify_that("date").is_valid_date(ignore_none=True),
 )
-def all_instruments(type=None, date=None):
-    # type: (str, Union[str, datetime, date]) -> pd.DataFrame
+def all_instruments(type: Optional[Union[str, Iterable[str]]] = None, date: Optional[Union[str, _datetime, date]] = None) -> pd.DataFrame:
     """
     获取某个国家市场的所有合约信息。使用者可以通过这一方法很快地对合约信息有一个快速了解，目前仅支持中国市场。
 
@@ -588,7 +590,7 @@ def all_instruments(type=None, date=None):
         dt = min(dt, env.trading_dt)
 
     if type is not None:
-        if isinstance(type, six.string_types):
+        if isinstance(type, str):
             type = [type]
 
         types = set()
@@ -602,7 +604,7 @@ def all_instruments(type=None, date=None):
     else:
         types = None
 
-    result = env.data_proxy.all_instruments(types, dt)
+    result = env.data_proxy.get_all_instruments(types, dt)
     if types is not None and len(types) == 1:
         data = []
         for i in result:
@@ -630,10 +632,10 @@ def all_instruments(type=None, date=None):
     EXECUTION_PHASE.SCHEDULED,
 )
 @apply_rules(verify_that("id_or_symbols").is_instance_of((str, Iterable)))
-def instruments(id_or_symbols):
-    # type: (Union[str, List[str]]) -> Union[Instrument, List[Instrument]]
+def instruments(id_or_symbols: Union[str, Iterable[str]]) -> Union[None, Instrument, List[Instrument]]:
     """
     获取某个国家市场内一个或多个合约的详细信息。目前仅支持中国市场。
+    若传入单个合约代码且存在多个历史合约，则返回合约列表；找不到合约时返回 None。
 
     :param id_or_symbols: 合约代码或者合约代码列表
 
@@ -671,7 +673,110 @@ def instruments(id_or_symbols):
 
             instruments('IF1701').days_to_expire()
     """
-    return Environment.get_instance().data_proxy.instruments(id_or_symbols)
+    env = Environment.get_instance()
+    data_proxy = env.data_proxy
+    if isinstance(id_or_symbols, str):
+        instruments = data_proxy.get_instrument_history(id_or_symbols)
+    else:
+        instruments = data_proxy.get_instruments_history(id_or_symbols)
+    # 返回值的行为有点恶心，为了兼容旧版本
+    if not instruments:
+        return None
+    if len(instruments) == 1:
+        return instruments[0]
+    return instruments
+
+
+@export_as_api
+@ExecutionContext.enforce_phase(
+    EXECUTION_PHASE.ON_INIT,
+    EXECUTION_PHASE.BEFORE_TRADING,
+    EXECUTION_PHASE.OPEN_AUCTION,
+    EXECUTION_PHASE.ON_BAR,
+    EXECUTION_PHASE.ON_TICK,
+    EXECUTION_PHASE.AFTER_TRADING,
+    EXECUTION_PHASE.SCHEDULED,
+)
+@apply_rules(assure_that("order_book_id").is_active_instrument())
+def active_instrument(order_book_id: Union[str, Instrument]) -> Instrument:
+    """
+    获取当前交易时点正在活跃（上市中、未退市）的合约对象。
+
+    :param order_book_id: 合约代码或 Instrument
+    :return: 当前交易时点有效的 Instrument 对象
+    :raises: 若合约在当前交易时点未上市或已退市，会抛出异常
+    """
+    return cast(Instrument, order_book_id)
+
+
+@export_as_api
+@ExecutionContext.enforce_phase(
+    EXECUTION_PHASE.ON_INIT,
+    EXECUTION_PHASE.BEFORE_TRADING,
+    EXECUTION_PHASE.OPEN_AUCTION,
+    EXECUTION_PHASE.ON_BAR,
+    EXECUTION_PHASE.ON_TICK,
+    EXECUTION_PHASE.AFTER_TRADING,
+    EXECUTION_PHASE.SCHEDULED,
+)
+@apply_rules(assure_that("order_book_id").is_valid_order_book_id())
+def instrument_history(order_book_id: str) -> List[Instrument]:
+    """
+    获取指定合约的历史记录列表（包含未上市或已退市合约）。
+
+    :param order_book_id: 合约代码或 symbol
+    :return: 合约历史列表，按上市时间排序
+    """
+    return Environment.get_instance().data_proxy.get_instrument_history(order_book_id)
+
+
+@export_as_api
+@ExecutionContext.enforce_phase(
+    EXECUTION_PHASE.ON_INIT,
+    EXECUTION_PHASE.BEFORE_TRADING,
+    EXECUTION_PHASE.OPEN_AUCTION,
+    EXECUTION_PHASE.ON_BAR,
+    EXECUTION_PHASE.ON_TICK,
+    EXECUTION_PHASE.AFTER_TRADING,
+    EXECUTION_PHASE.SCHEDULED,
+)
+@apply_rules(assure_that("order_book_ids").is_valid_oid_list())
+def active_instruments(
+    order_book_ids: Union[str, Instrument, Iterable[str], Iterable[Instrument]]
+) -> Dict[str, Instrument]:
+    """
+    批量获取当前交易时点已上市的合约对象。
+
+    :param order_book_ids: 合约代码或 Instrument 的可迭代对象
+    :return: order_book_id -> Instrument 的映射
+    """
+    env = Environment.get_instance()
+    dt = env.trading_dt
+    return env.data_proxy.get_active_instruments(cast(list, order_book_ids), dt)
+
+
+@export_as_api
+@ExecutionContext.enforce_phase(
+    EXECUTION_PHASE.ON_INIT,
+    EXECUTION_PHASE.BEFORE_TRADING,
+    EXECUTION_PHASE.OPEN_AUCTION,
+    EXECUTION_PHASE.ON_BAR,
+    EXECUTION_PHASE.ON_TICK,
+    EXECUTION_PHASE.AFTER_TRADING,
+    EXECUTION_PHASE.SCHEDULED,
+)
+@apply_rules(assure_that("order_book_ids").is_valid_oid_list())
+def instruments_history(
+    order_book_ids: Union[str, Instrument, Iterable[str], Iterable[Instrument]]
+) -> List[Instrument]:
+    """
+    批量获取合约历史记录列表（包含已退市合约）。
+
+    :param order_book_ids: 合约代码或 Instrument 的可迭代对象
+    :return: 合约对象列表
+    """
+    env = Environment.get_instance()
+    return env.data_proxy.get_instruments_history(cast(list, order_book_ids))
 
 
 @export_as_api
@@ -679,8 +784,7 @@ def instruments(id_or_symbols):
     verify_that("start_date").is_valid_date(ignore_none=False),
     verify_that("end_date").is_valid_date(ignore_none=False),
 )
-def get_trading_dates(start_date, end_date):
-    # type: (Union[str, date, datetime, pd.Timestamp], Union[str, date, datetime, pd.Timestamp]) -> pd.DatetimeIndex
+def get_trading_dates(start_date: Union[str, DateLike], end_date: Union[str, DateLike]) -> pd.DatetimeIndex:
     """
     获取某个国家市场的交易日列表（起止日期加入判断）。目前仅支持中国市场。
 
@@ -696,8 +800,7 @@ def get_trading_dates(start_date, end_date):
     verify_that("date").is_valid_date(ignore_none=False),
     verify_that("n").is_instance_of(int).is_greater_or_equal_than(1),
 )
-def get_previous_trading_date(date, n=1):
-    # type: (Union[str, date, datetime, pd.Timestamp], Optional[int]) -> date
+def get_previous_trading_date(date: Union[str, DateLike], n: int = 1) -> date:
     """
     获取指定日期的之前的第 n 个交易日。
 
@@ -721,8 +824,7 @@ def get_previous_trading_date(date, n=1):
     verify_that("date").is_valid_date(ignore_none=False),
     verify_that("n").is_instance_of(int).is_greater_or_equal_than(1),
 )
-def get_next_trading_date(date, n=1):
-    # type: (Union[str, date, datetime, pd.Timestamp], Optional[int]) -> date
+def get_next_trading_date(date: Union[str, DateLike], n: int = 1) -> date:
     """
     获取指定日期之后的第 n 个交易日
 
@@ -750,9 +852,8 @@ def get_next_trading_date(date, n=1):
     EXECUTION_PHASE.AFTER_TRADING,
     EXECUTION_PHASE.SCHEDULED,
 )
-@apply_rules(verify_that("id_or_symbol").is_valid_instrument())
-def current_snapshot(id_or_symbol):
-    # type: (Union[str, Instrument]) -> Optional[TickObject]
+@apply_rules(verify_that("id_or_symbol").is_valid_order_book_id())
+def current_snapshot(id_or_symbol: Union[str, Instrument]) -> Optional[TickObject]:
     """
     获得当前市场快照数据。只能在日内交易阶段调用，获取当日调用时点的市场快照数据。
     市场快照数据记录了每日从开盘到当前的数据信息，可以理解为一个动态的day bar数据。
@@ -793,8 +894,7 @@ def current_snapshot(id_or_symbol):
 
 
 @export_as_api
-def get_positions():
-    # type: () -> List[Position]
+def get_positions() -> List[Position]:
     """
     获取所有持仓对象列表。
 
@@ -814,12 +914,13 @@ def get_positions():
 
 @export_as_api
 @apply_rules(
+    # 注意，此处存在不兼容的改动，旧的行为：在合约未上市时获取到的
+    verify_that("order_book_id").is_active_instrument(),
     verify_that("direction").is_in([POSITION_DIRECTION.LONG, POSITION_DIRECTION.SHORT])
 )
-def get_position(order_book_id, direction=POSITION_DIRECTION.LONG):
-    # type: (str, Optional[POSITION_DIRECTION]) -> Position
+def get_position(order_book_id: str, direction: POSITION_DIRECTION = POSITION_DIRECTION.LONG) -> Position:
     """
-    获取某个标的的持仓对象。
+    获取某个标的的持仓对象。注：不可传入未上市的 order_book_id，否则将抛出 InstrumentNotFound 异常。
 
     :param order_book_id: 标的编号
     :param direction: 持仓方向
@@ -845,8 +946,7 @@ def get_position(order_book_id, direction=POSITION_DIRECTION.LONG):
     verify_that("event_type").is_instance_of(EVENT),
     verify_that("handler").is_instance_of(types.FunctionType),
 )
-def subscribe_event(event_type, handler):
-    # type: (EVENT, Callable[[StrategyContext, Event], None]) -> None
+def subscribe_event(event_type: EVENT, handler: Callable[[StrategyContext, Event], None]) -> None:
     """
     订阅框架内部事件，注册事件处理函数
 
@@ -863,7 +963,7 @@ def subscribe_event(event_type, handler):
 
 @export_as_api
 def symbol(order_book_id, sep=", "):
-    if isinstance(order_book_id, six.string_types):
+    if isinstance(order_book_id, str):
         return "{}[{}]".format(order_book_id, Environment.get_instance().get_instrument(order_book_id).symbol)
     else:
         s = sep.join(symbol(item) for item in order_book_id)
@@ -907,8 +1007,7 @@ def deposit(account_type: str, amount: float, receiving_days: int = 0):
     verify_that("account_type").is_in(DEFAULT_ACCOUNT_TYPE),
     verify_that("amount").is_number(),
 )
-def withdraw(account_type, amount):
-    # type: (str, float) -> None
+def withdraw(account_type: str, amount: float) -> None:
     """
     出金（减少账户资金）
 
@@ -932,7 +1031,7 @@ def withdraw(account_type, amount):
     verify_that("account_type").is_in(DEFAULT_ACCOUNT_TYPE),
     verify_that("amount", pre_check=True).is_instance_of((int, float)).is_greater_than(0),
 )
-def finance(amount, account_type=DEFAULT_ACCOUNT_TYPE.STOCK):
+def finance(amount: float, account_type: DEFAULT_ACCOUNT_TYPE = DEFAULT_ACCOUNT_TYPE.STOCK) -> None:
     """
     融资
 
@@ -955,7 +1054,7 @@ def finance(amount, account_type=DEFAULT_ACCOUNT_TYPE.STOCK):
     verify_that("account_type").is_in(DEFAULT_ACCOUNT_TYPE),
     verify_that("amount", pre_check=True).is_instance_of((int, float)).is_greater_than(0),
 )
-def repay(amount, account_type=DEFAULT_ACCOUNT_TYPE.STOCK):
+def repay(amount: float, account_type: DEFAULT_ACCOUNT_TYPE = DEFAULT_ACCOUNT_TYPE.STOCK) -> None:
     """
     还款
 
@@ -965,5 +1064,3 @@ def repay(amount, account_type=DEFAULT_ACCOUNT_TYPE.STOCK):
     """
     env = Environment.get_instance()
     return env.portfolio.finance_repay(amount * -1, account_type)
-
-

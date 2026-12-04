@@ -13,10 +13,11 @@
 #         详细的授权流程，请联系 public@ricequant.com 获取。
 
 import datetime
+import numpy as np
+import pandas as pd
 from typing import Union
 from collections import namedtuple
 
-import six
 from dateutil.parser import parse
 
 from rqalpha.utils.functools import lru_cache
@@ -33,8 +34,11 @@ def convert_date_to_date_int(dt):
 
 def convert_date_to_int(dt):
     # 原先的写法在pandas2.0下会被转化为int32类型导致精度丢失
-    t = dt.year * 10000000000 + dt.month * 100000000 + dt.day * 1000000
-    return t
+    # 在pandas 2.x中，DatetimeIndex的year/month/day返回int32，需要先转换为int64避免溢出
+    year, month, day = dt.year, dt.month, dt.day
+    if isinstance(dt, pd.DatetimeIndex):
+        year, month, day = year.astype(np.int64), month.astype(np.int64), day.astype(np.int64)
+    return year * 10000000000 + month * 100000000 + day * 1000000
 
 
 def convert_dt_to_int(dt):
@@ -86,14 +90,28 @@ def convert_date_time_ms_int_to_datetime(date_int, time_int):
                       microsecond=millisecond * 1000)
 
 
-def to_date(date):
-    # type: (Union[str, datetime.date, datetime.datetime]) -> datetime.date
-    if isinstance(date, six.string_types):
+def to_date(date: Union[str, datetime.date, datetime.datetime]) -> datetime.date:
+    if isinstance(date, str):
         return parse(date).date()
-    elif isinstance(date, datetime.date):
-        return date
     elif isinstance(date, datetime.datetime):
         return date.date()
+    elif isinstance(date, datetime.date):
+        return date
     else:
         raise RQInvalidArgument("unknown date value: {}".format(date))
 
+
+# 中国市场时区（北京时间，东八区）。中国自 1991 年起不再使用夏令时，因此固定 UTC+8 偏移即可
+CHINA_TIMEZONE = datetime.timezone(datetime.timedelta(hours=8))
+
+
+def china_now() -> datetime.datetime:
+    """获取当前中国市场时区（北京时间）的时间
+    返回带 tzinfo 的 datetime，其取值与运行机器的本地时区无关。
+    """
+    return datetime.datetime.now(CHINA_TIMEZONE)
+
+
+def china_today() -> datetime.date:
+    """获取当前中国市场时区（北京时间）的日期"""
+    return china_now().date()

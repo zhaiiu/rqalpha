@@ -250,6 +250,12 @@ order_target_portfolio - 批量调仓「股票专用」
 .. autofunction:: order_target_portfolio
 
 
+order_target_portfolio_smart - 批量调仓「股票专用」
+------------------------------------------------------
+
+.. autofunction:: order_target_portfolio_smart
+
+
 buy_open - 买开「期货专用」
 ------------------------------------------------------
 
@@ -323,6 +329,30 @@ instruments - 合约详细信息
 ------------------------------------------------------
 
 ..  autofunction:: instruments
+
+
+active_instrument - 当前交易时点活跃合约
+------------------------------------------------------
+
+..  autofunction:: active_instrument
+
+
+instrument_history - 合约历史记录
+------------------------------------------------------
+
+..  autofunction:: instrument_history
+
+
+active_instruments - 批量活跃合约
+------------------------------------------------------
+
+..  autofunction:: active_instruments
+
+
+instruments_history - 批量合约历史记录
+------------------------------------------------------
+
+..  autofunction:: instruments_history
 
 
 history_bars - 某一合约历史 bar 数据
@@ -562,27 +592,31 @@ scheduler.run_monthly - 每月运行
 
         #scheduler调用的函数需要包括context, bar_dict两个参数
         def query_fundamental(context, bar_dict):
-                # 查询revenue前十名的公司的股票并且他们的pe_ratio在25和30之间。打fundamentals的时候会有auto-complete方便写查询代码。
-            fundamental_df = get_fundamentals(
-                query(
-                    fundamentals.income_statement.revenue, fundamentals.eod_derivative_indicator.pe_ratio
-                ).filter(
-                    fundamentals.eod_derivative_indicator.pe_ratio > 25
-                ).filter(
-                    fundamentals.eod_derivative_indicator.pe_ratio < 30
-                ).order_by(
-                    fundamentals.income_statement.revenue.desc()
-                ).limit(
-                    10
-                )
-            )
+            # 待筛选的股票池。get_factor / get_pit_financials_ex 需要显式给出候选标的
+            stocks = index_components('000300.XSHG')
+
+            # 取静态市盈率因子（估值指标），expect_df=True 时以 (order_book_id, date) 为索引返回
+            pe_ratio = get_factor(stocks, 'pe_ratio_lyr', count=1, expect_df=True)['pe_ratio_lyr']
+            pe_ratio = pe_ratio.groupby(level='order_book_id').last()
+
+            # 筛出 pe_ratio 在 25 和 30 之间的股票
+            candidates = pe_ratio[(pe_ratio > 25) & (pe_ratio < 30)].index.tolist()
+
+            # 取这些股票最新一期的营业收入（三大表），以 (order_book_id, quarter) 为索引返回
+            revenue = get_pit_financials_ex(candidates, ['revenue'], 1)['revenue']
+            revenue = revenue.groupby(level='order_book_id').last()
+
+            # 按营业收入降序取前 10 名
+            fundamental_df = revenue.sort_values(ascending=False).head(10).to_frame('revenue')
 
             # 将查询结果dataframe的fundamental_df存放在context里面以备后面只需：
             context.fundamental_df = fundamental_df
 
             # 实时打印日志看下查询结果，会有我们精心处理的数据表格显示：
             logger.info(context.fundamental_df)
-            update_universe(context.fundamental_df.columns.values)
+
+            # 用筛选出的标的更新股票池
+            update_universe(fundamental_df.index.tolist())
 
          # 在这个方法中编写任何的初始化逻辑。context对象将会在你的算法策略的任何方法之间做传递。
         def init(context):
@@ -769,6 +803,10 @@ Instrument - 交易标的
 
         【int】股票：一手对应多少股，中国A股一手是100股。期货：一律为1。
 
+    ..  py:attribute:: fund_type（基金专用）
+
+        【str or None】基金类型。ETF 常见取值包括 ``Bond``、``BondIndex``、``ShortBond``、``Money``、``Stock``、``Hybrid``、``StockIndex``、``Related``、``QDII`` 和 ``Other``。ETF 数据不包含该字段时抛出 ``KeyError``；其他品种缺少该字段时返回 ``None``。
+
     ..  py:attribute:: sector_code（股票专用）
 
         【str】板块缩写代码，全球通用标准定义
@@ -864,6 +902,12 @@ Instrument对象也支持如下方法：
     .. code-block:: python
 
         instruments(order_book_id).tick_size()
+
+合约在指定日期是否在交易：
+
+    .. code-block:: python
+
+        instrument(order_book_id).active_at(dt)
 
 枚举常量
 ======================================================

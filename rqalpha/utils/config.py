@@ -21,13 +21,13 @@ import codecs
 import pandas as pd
 import yaml
 import simplejson as json
-import six
+import click
 
 from rqalpha.const import RUN_TYPE, PERSIST_MODE, COMMISSION_TYPE
 from rqalpha.utils import RqAttrDict, logger
 from rqalpha.utils.i18n import gettext as _, set_locale
 from rqalpha.utils.dict_func import deep_update
-from rqalpha.utils.logger import system_log
+from rqalpha.utils.logger import system_log, init_logger
 from rqalpha.mod.utils import mod_config_value_parse
 
 
@@ -99,11 +99,11 @@ def code_config(config, source_code=None):
         scope = {'define_parameter': noop}
 
         code = compile(source_code, config["base"]["strategy_file"], 'exec')
-        six.exec_(code, scope)
+        exec(code, scope)
 
         return scope.get('__config__', {})
     except Exception as e:
-        system_log.error(_(u"in parse_user_config, exception: {e}").format(e=e))
+        system_log.error(_("in parse_user_config, exception: {e}").format(e=e))
         return {}
 
 
@@ -115,13 +115,38 @@ def dump_config(config_path, config, dumper=yaml.Dumper):
         stream.write(yaml.dump(config, Dumper=dumper))
 
 
+def _check_capital_gain_tax_rate(base_config):
+    # Check if capital_gain_tax_rate is explicitly set;if not,throw a warning.
+    # This check will be remove in a later version.
+    if "capital_gain_tax_rate" not in base_config:
+        init_logger()
+        system_log.warning(_(
+            "The strategy requires explicit configuration of base.capital_gain_tax_rate, \
+which currently has a default value of 0 and will be changed to a non-zero value in a future version.\
+(The configuration description can be found at https://www.ricequant.com/doc/rqalpha-plus/api/config)"
+            ))
+
+
+def _has_capital_gain_tax_rate(is_provided: bool, *args):
+    if is_provided:
+        return is_provided
+    for config in args:
+        if "capital_gain_tax_rate" in config.get("base", {}):
+            return True
+    return False
+
+
 def parse_config(config_args, config_path=None, click_type=False, source_code=None, user_funcs=None):
     conf = default_config()
-    deep_update(user_config(), conf)
-    deep_update(project_config(), conf)
+    user_conf = user_config()
+    project_conf = project_config()
+    has_capital_gain_tax_rate = _has_capital_gain_tax_rate(False, user_conf, project_conf)
+    deep_update(user_conf, conf)
+    deep_update(project_conf, conf)
     if config_path is not None:
-        deep_update(load_yaml(config_path), conf)
-
+        config_file_conf = load_yaml(config_path)
+        has_capital_gain_tax_rate = _has_capital_gain_tax_rate(has_capital_gain_tax_rate, config_file_conf)
+        deep_update(config_file_conf, conf)
     if 'base__strategy_file' in config_args and config_args['base__strategy_file']:
         # FIXME: ugly, we need this to get code
         conf['base']['strategy_file'] = config_args['base__strategy_file']
@@ -130,7 +155,9 @@ def parse_config(config_args, config_path=None, click_type=False, source_code=No
         conf['base']['strategy_file'] = config_args['base']['strategy_file']
 
     if user_funcs is None:
-        for k, v in code_config(conf, source_code).items():
+        code_conf = code_config(conf, source_code)
+        has_capital_gain_tax_rate = _has_capital_gain_tax_rate(has_capital_gain_tax_rate, code_conf)
+        for k, v in code_conf.items():
             if k in conf['whitelist']:
                 deep_update(v, conf[k])
 
@@ -140,6 +167,11 @@ def parse_config(config_args, config_path=None, click_type=False, source_code=No
         config_args[key] = mod_config_value_parse(v)
 
     if click_type:
+        has_capital_gain_tax_rate = has_capital_gain_tax_rate or (
+            "base__capital_gain_tax_rate" in config_args and
+            config_args["base__capital_gain_tax_rate"] is not None and
+            config_args["base__capital_gain_tax_rate"] != tuple()
+        )
         for k, v in config_args.items():
             # click multiple=True时传入tuple类型 无输入时为tuple()
             if v is None or (v == tuple()):
@@ -155,7 +187,11 @@ def parse_config(config_args, config_path=None, click_type=False, source_code=No
                 sub_dict = sub_dict[p]
             sub_dict[key_path[-1]] = v
     else:
+        has_capital_gain_tax_rate = _has_capital_gain_tax_rate(has_capital_gain_tax_rate, config_args)
         deep_update(config_args, conf)
+
+    if not has_capital_gain_tax_rate:
+        _check_capital_gain_tax_rate({})
 
     config = RqAttrDict(conf)
 
@@ -171,13 +207,15 @@ def parse_config(config_args, config_path=None, click_type=False, source_code=No
         config.base.data_bundle_path = os.path.join(os.path.expanduser(rqalpha_path), "bundle")
 
     config.base.run_type = parse_run_type(config.base.run_type)
+    if config.base.run_type == RUN_TYPE.LIVE_TRADING and config.base.partial_fill_on_insufficient_cash:
+        raise ValueError(_("partial_fill_on_insufficient_cash is not supported in live trading"))
     config.base.accounts = parse_accounts(config.base.accounts)
     config.base.init_positions = parse_init_positions(config.base.init_positions)
     config.base.persist_mode = parse_persist_mode(config.base.persist_mode)
     config.base.future_info = parse_future_info(config.base.future_info)
 
     if config.extra.context_vars:
-        if isinstance(config.extra.context_vars, six.string_types):
+        if isinstance(config.extra.context_vars, str):
             config.extra.context_vars = json.loads(config.extra.context_vars)
 
     if config.base.frequency == "1d":
@@ -201,9 +239,9 @@ def parse_future_info(future_info):
             ):
                 new_info.setdefault(underlying_symbol, {})[field] = float(value)
             elif field == "commission_type":
-                if isinstance(value, six.string_types) and value.upper() == "BY_MONEY":
+                if isinstance(value, str) and value.upper() == "BY_MONEY":
                     new_info.setdefault(underlying_symbol, {})[field] = COMMISSION_TYPE.BY_MONEY
-                elif isinstance(value, six.string_types) and value.upper() == "BY_VOLUME":
+                elif isinstance(value, str) and value.upper() == "BY_VOLUME":
                     new_info.setdefault(underlying_symbol, {})[field] = COMMISSION_TYPE.BY_VOLUME
                 elif isinstance(value, COMMISSION_TYPE):
                     new_info.setdefault(underlying_symbol, {})[field] = value
@@ -227,9 +265,6 @@ def parse_accounts(accounts):
         starting_cash = float(starting_cash)
         a[account_type.upper()] = starting_cash
 
-    # if len(a) == 0:
-    #     raise RuntimeError(_(u"None account type has been selected."))
-
     return a
 
 
@@ -242,18 +277,18 @@ def parse_init_positions(positions):
         try:
             order_book_id, quantity = s.split(':')
         except ValueError:
-            raise RuntimeError(_(u"invalid init position {}, should be in format 'order_book_id:quantity'").format(s))
+            raise RuntimeError(_("invalid init position {}, should be in format 'order_book_id:quantity'").format(s))
 
         try:
             result.append((order_book_id, float(quantity)))
         except ValueError:
-            raise RuntimeError(_(u"invalid quantity for instrument {order_book_id}: {quantity}").format(
+            raise RuntimeError(_("invalid quantity for instrument {order_book_id}: {quantity}").format(
                 order_book_id=order_book_id, quantity=quantity))
     return result
 
 
 def parse_run_type(rt_str):
-    assert isinstance(rt_str, six.string_types)
+    assert isinstance(rt_str, str)
     mapping = {
         "b": RUN_TYPE.BACKTEST,
         "p": RUN_TYPE.PAPER_TRADING,
@@ -262,11 +297,11 @@ def parse_run_type(rt_str):
     try:
         return mapping[rt_str]
     except KeyError:
-        raise RuntimeError(_(u"unknown run type: {}").format(rt_str))
+        raise RuntimeError(_("unknown run type: {}").format(rt_str))
 
 
 def parse_persist_mode(persist_mode):
-    assert isinstance(persist_mode, six.string_types)
+    assert isinstance(persist_mode, str)
     mapping = {
         "real_time": PERSIST_MODE.REAL_TIME,
         "on_crash": PERSIST_MODE.ON_CRASH,
@@ -275,4 +310,4 @@ def parse_persist_mode(persist_mode):
     try:
         return mapping[persist_mode]
     except KeyError:
-        raise RuntimeError(_(u"unknown persist mode: {}").format(persist_mode))
+        raise RuntimeError(_("unknown persist mode: {}").format(persist_mode))

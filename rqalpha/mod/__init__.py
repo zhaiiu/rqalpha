@@ -15,6 +15,7 @@
 #         在此前提下，对本软件的使用同样需要遵守 Apache 2.0 许可，Apache 2.0 许可与本许可冲突之处，以本许可为准。
 #         详细的授权流程，请联系 public@ricequant.com 获取。
 
+import sys
 import copy
 import typing
 from collections import OrderedDict
@@ -23,7 +24,8 @@ from rqalpha.interface import AbstractMod
 from rqalpha.utils.package_helper import import_mod
 from rqalpha.utils.logger import system_log
 from rqalpha.utils.i18n import gettext as _
-from rqalpha.utils import RqAttrDict
+from rqalpha.utils import RqAttrDict, create_custom_exception
+from rqalpha.utils.exception import ExceptionGroup
 
 
 class ModHandler(object):
@@ -50,7 +52,7 @@ class ModHandler(object):
                 lib_name = "rqalpha.mod.rqalpha_mod_" + mod_name
             else:
                 lib_name = "rqalpha_mod_" + mod_name
-            system_log.debug(_(u"loading mod {}").format(lib_name))
+            system_log.debug(_("loading mod {}").format(lib_name))
             mod_module = import_mod(lib_name)
             if mod_module is None:
                 del self._mod_list[idx]
@@ -68,22 +70,28 @@ class ModHandler(object):
 
     def start_up(self):
         for mod_name, mod_config in self._mod_list:
-            system_log.debug(_(u"mod start_up [START] {}\n{}").format(mod_name, mod_config))
+            system_log.debug(_("mod start_up [START] {}\n{}").format(mod_name, mod_config))
             self._mod_dict[mod_name].start_up(self._env, mod_config)
-            system_log.debug(_(u"mod start_up [END]   {}").format(mod_name))
+            system_log.debug(_("mod start_up [END]   {}").format(mod_name))
 
     def tear_down(self, *args):
         result = {}
+        exceptions = []
         for mod_name, __ in reversed(self._mod_list):
             try:
-                system_log.debug(_(u"mod tear_down [START] {}").format(mod_name))
+                system_log.debug(_("mod tear_down [START] {}").format(mod_name))
                 ret = self._mod_dict[mod_name].tear_down(*args)
-                system_log.debug(_(u"mod tear_down [END]   {}").format(mod_name))
+                system_log.debug(_("mod tear_down [END]   {}").format(mod_name))
             except Exception as e:
+                exc_type, exc_val, exc_tb = sys.exc_info()
+                exceptions.append(create_custom_exception(exc_type, exc_val, exc_tb, self._env.config.base.strategy_file))
                 system_log.exception("tear down fail for {}", mod_name)
                 continue
-            if ret is not None:
-                result[mod_name] = ret
+            else:
+                if ret is not None:
+                    result[mod_name] = ret
+        if exceptions:
+            raise ExceptionGroup("Mod tear down failed", exceptions)
         return result
 
 

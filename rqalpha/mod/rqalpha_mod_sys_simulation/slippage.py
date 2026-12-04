@@ -16,11 +16,9 @@
 #         详细的授权流程，请联系 public@ricequant.com 获取。
 
 
-import abc
 import importlib
+from abc import ABC, abstractmethod
 from rqalpha.utils import is_valid_price
-
-from six import with_metaclass
 
 from rqalpha.const import SIDE
 from rqalpha.utils.exception import patch_user_exc
@@ -45,16 +43,15 @@ class SlippageDecider(object):
         except (ImportError, AttributeError):
             raise RuntimeError(_("Missing SlippageModel {}").format(module_name))
 
-        self.decider = slippage_cls(rate)  # type: BaseSlippage
+        self.decider: BaseSlippage = slippage_cls(rate)
 
     def get_trade_price(self, order, price):
         return self.decider.get_trade_price(order, price)
 
 
-class BaseSlippage(with_metaclass(abc.ABCMeta)):
-    @abc.abstractmethod
-    def get_trade_price(self, order, price):
-        # type: (Order, float) -> float
+class BaseSlippage(ABC):
+    @abstractmethod
+    def get_trade_price(self, order: Order, price: float) -> float:
         raise NotImplementedError
 
 
@@ -64,10 +61,9 @@ class PriceRatioSlippage(BaseSlippage):
         if 0 <= rate < 1:
             self.rate = rate
         else:
-            raise patch_user_exc(ValueError(_(u"invalid slippage rate value: value range is [0, 1)")))
+            raise patch_user_exc(ValueError(_("invalid slippage rate value: value range is [0, 1)")))
 
-    def get_trade_price(self, order, price):
-        # type: (Order, float) -> float
+    def get_trade_price(self, order: Order, price: float) -> float:
         if order.position_effect == POSITION_EFFECT.EXERCISE:
             raise NotImplementedError("PriceRatioSlippage cannot handle exercise order")
         temp_price = price + price * self.rate * (1 if order.side == SIDE.BUY else -1)
@@ -87,10 +83,9 @@ class TickSizeSlippage(BaseSlippage):
         if 0 <= rate:
             self.rate = rate
         else:
-            raise patch_user_exc(ValueError(_(u"invalid slippage rate value: value range is greater than 0")))
+            raise patch_user_exc(ValueError(_("invalid slippage rate value: value range is greater than 0")))
 
-    def get_trade_price(self, order, price):
-        # type: (Order, float) -> float
+    def get_trade_price(self, order: Order, price: float) -> float:
         if order.position_effect == POSITION_EFFECT.EXERCISE:
             raise NotImplementedError("TickSizeSlippage cannot handle exercise order")
         tick_size = Environment.get_instance().data_proxy.instrument(order.order_book_id).tick_size()
@@ -99,7 +94,7 @@ class TickSizeSlippage(BaseSlippage):
 
         if price <= 0:
             raise patch_user_exc(ValueError(_(
-                u"invalid slippage rate value {} which cause price <= 0"
+                "invalid slippage rate value {} which cause price <= 0"
             ).format(self.rate)))
 
         return price
@@ -110,7 +105,7 @@ class LimitPriceSlippage(BaseSlippage):
     def __init__(self, _):
         pass
 
-    def get_trade_price(self, order, price):  # type: (Order, float) -> float
+    def get_trade_price(self, order: Order, price: float) -> float:
         if order.type == ORDER_TYPE.LIMIT:
             return order.price
         else:

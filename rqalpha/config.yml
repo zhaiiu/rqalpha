@@ -6,6 +6,8 @@ version: 0.1.6
 whitelist: [base, extra, validator, mod]
 
 base:
+  # 交易市场，当前支持 'CN' 和 'HK'，注意当开启 'HK' 时，回测将无法交易 A股 市场的任何标的
+  market: CN
   # 数据源所存储的文件路径
   data_bundle_path: ~
   # 启动的策略文件路径
@@ -35,7 +37,7 @@ base:
   init_positions: {}
   # 根据价格最小变动单位调整发单价格
   round_price: false
-  # 用户自定义的期货合约数据，用于设置期货手续菲费率
+  # 用户自定义的期货合约数据，用于设置期货手续费费率
   future_info: {}
   # 强平
   forced_liquidation: true
@@ -48,6 +50,11 @@ base:
   auto_update_bundle_path: ~
   # 一年交易日天数，默认使用DAYS_CNT.TRADING_DAYS_A_YEAR
   custom_trading_days_a_year: ~
+  # 商品转让增值税及其他税费的费率
+  # 当前版本默认值设置为 0 以向前兼容，将在后续版本中将默认值设置为 0.0318(该取值可见 CapitalGainsTaxMixin 类的说明)
+  capital_gain_tax_rate: 0
+  # 开仓订单在资金不足时进入“尽量成交”逻辑，可用于模拟真实交易中的算法母单执行过程
+  partial_fill_on_insufficient_cash: false
 
 extra:
   # 选择日期的输出等级，有 `verbose` | `info` | `warning` | `error` 等选项，您可以通过设置 `verbose` 来查看最详细的日志，
